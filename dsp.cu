@@ -8,16 +8,13 @@
 #include <string>
 #include <stdexcept>
 #include <vector>
-#include <npp.h>
-#include <nppcore.h>
-#include <nppdefs.h>
-#include <npps.h>
 #include <complex>
 #include <cublas_v2.h>
 #include <cmath>
 #include <limits>
 #include <numeric>
-#include "strided_range.cuh"
+#include <algorithm>
+#include <utility>
 #include "tiled_range.cuh"
 #include <thrust/complex.h>
 #include <thrust/transform.h>
@@ -28,37 +25,17 @@
 #include <thrust/reduce.h>
 #include <thrust/iterator/zip_iterator.h>
 #include <thrust/zip_function.h>
-#include <thrust/iterator/constant_iterator.h>
-#include "npp_status_check.h"
 
-// #define _DEBUG1
-
-inline void check_cufft_error(cufftResult cufft_err, std::string&& msg)
+inline void check_cufft_error(cufftResult status, const char* message)
 {
-#ifdef _DEBUG1
-
-    if (cufft_err != CUFFT_SUCCESS)
-        throw std::runtime_error(msg);
-
-#endif // NDEBUG
+    if (status != CUFFT_SUCCESS)
+        throw std::runtime_error(std::string(message) + " (cuFFT status " + std::to_string(status) + ")");
 }
 
-inline void check_cublas_error(cublasStatus_t err, std::string&& msg)
+inline void check_cublas_error(cublasStatus_t status, const char* message)
 {
-#ifdef _DEBUG1
-
-    if (err != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error(msg);
-
-#endif // NDEBUG
-}
-
-inline void check_npp_error(NppStatus err, std::string&& msg)
-{
-#ifdef _DEBUG1
-    if (err != NPP_SUCCESS)
-        throw std::runtime_error(NppStatusToString(err) + "; " + msg);
-#endif // NDEBUG
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error(std::string(message) + " (cuBLAS status " + std::to_string(status) + ")");
 }
 
 template <typename T>
@@ -136,8 +113,8 @@ dsp::dsp(size_t len, uint64_t n,
     validateSamplerate(samplerate);
     if (!hasSecondField() && result_mode != ResultMode::AverageOnly)
         throw std::runtime_error("channel_layout='one_complex' only supports result_mode='average'");
-    downconversion_coeffs.resize(total_length, tcf(0.f));
-    firwin.resize(total_length, tcf(0.f)); // GPU memory for the filtering window
+    downconversion_coeffs.resize(trace_length, tcf(0.f));
+    firwin.resize(trace_length, tcf(0.f));
     average_state.subtraction_trace1.resize(resampled_total_length, tcf(0.f));
     average_state.tmp1.resize(resampled_trace_length, tcf(0.f));
     if (hasSecondField())
@@ -147,13 +124,13 @@ dsp::dsp(size_t len, uint64_t n,
     }
     if (hasAllCorrelators())
         all_state.tmp_cross.resize(resampled_trace_length, tcf(0.f));
-    int device_id;
-    cudaGetDevice(&device_id);
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, device_id);
-    int major, minor;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id);
+    if (lagOnly())
+    {
+        if (resampled_trace_length > std::numeric_limits<int>::max() / 2)
+            throw std::runtime_error("Padded lag FFT exceeds cuFFT length limit");
+        check_cufft_error(cufftPlan1d(&inverseLag, int(2 * resampled_trace_length), CUFFT_C2C, 1),
+                          "Creating inverse lag FFT");
+    }
     // Allocate arrays on GPU for every stream
     for (int i = 0; i < num_streams; i++)
     {
@@ -164,44 +141,48 @@ dsp::dsp(size_t len, uint64_t n,
         // Create streams for parallel data processing
         handleError(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking));
         handleError(cudaEventCreateWithFlags(&input_copy_done[i], cudaEventDisableTiming));
-        // check_npp_error(initNppStreamContext(&streamContexts[i], streams[i]), "Npp Error GetStreamContext");
-        streamContexts[i].nCudaDeviceId = device_id;
-        streamContexts[i].nMultiProcessorCount = prop.multiProcessorCount;
-        streamContexts[i].nMaxThreadsPerMultiProcessor = prop.maxThreadsPerMultiProcessor;
-        streamContexts[i].nMaxThreadsPerBlock = prop.maxThreadsPerBlock;
-        streamContexts[i].nSharedMemPerBlock = prop.sharedMemPerBlock;
-        streamContexts[i].nCudaDevAttrComputeCapabilityMajor = major;
-        streamContexts[i].nCudaDevAttrComputeCapabilityMinor = minor;
-        streamContexts[i].hStream = streams[i];
-        cudaStreamGetFlags(streams[i], &streamContexts[i].nStreamFlags);
-
-
         // Allocate arrays on GPU for every channel of digitizer
         average_state.data1[i].resize(total_length, tcf(0.f));
-        average_state.data1_resampled[i].resize(resampled_total_length, tcf(0.f));
+        if (oversampling != 1)
+            average_state.data1_resampled[i].resize(resampled_total_length, tcf(0.f));
         average_state.subtraction_data1[i].resize(resampled_total_length, tcf(0.f));
 
         if (hasSecondField())
         {
             average_state.data2[i].resize(total_length, tcf(0.f));
-            average_state.data2_resampled[i].resize(resampled_total_length, tcf(0.f));
+            if (oversampling != 1)
+                average_state.data2_resampled[i].resize(resampled_total_length, tcf(0.f));
             average_state.subtraction_data2[i].resize(resampled_total_length, tcf(0.f));
         }
 
         if (hasG1())
         {
-            g1_state.data2_resampled_conj[i].resize(resampled_total_length, tcf(0.f));
             g1_state.g1[i].resize(out_size, tcf(0.f));
         }
 
         if (hasAllCorrelators())
         {
-            all_state.data1_resampled_conj[i].resize(resampled_total_length, tcf(0.f));
             all_state.g1_annihilation[i].resize(out_size, tcf(0.f));
-            all_state.g1_creation[i].resize(out_size, tcf(0.f));
-            all_state.g1_reordered[i].resize(out_size, tcf(0.f));
             all_state.cross_power[i].resize(resampled_total_length, tcf(0.f));
             all_state.cross_spectrum[i].resize(resampled_total_length, tcf(0.f));
+        }
+
+        if (result_mode == ResultMode::G1G2)
+        {
+            power[i].resize(resampled_total_length);
+            g2[i].resize(out_size, tcf(0.f));
+        }
+        if (lagOnly())
+        {
+            const int width = int(2 * resampled_trace_length);
+            paddedA[i].resize(width * batch_size);
+            paddedB[i].resize(width * batch_size);
+            const size_t bins = width * lagTiles();
+            spectrum1[i].resize(bins);
+            if (result_mode == ResultMode::G1G2Tau)
+                spectrum2[i].resize(bins);
+            check_cufft_error(cufftPlan1d(&forwardLag[i], width, CUFFT_C2C, int(batch_size)), "Creating lag FFT");
+            check_cufft_error(cufftSetStream(forwardLag[i], streams[i]), "Setting lag FFT stream");
         }
 
         // Initialize cuFFT plans
@@ -239,7 +220,11 @@ dsp::dsp(size_t len, uint64_t n,
 // DSP destructor
 dsp::~dsp()
 {
+    for (const auto stream : streams)
+        cudaStreamSynchronize(stream);
+    destroyProcessingGraphs();
     deleteBuffer();
+    if (inverseLag) cufftDestroy(inverseLag);
 
     if (average_state.s21_sum1 != nullptr)
         cudaFree(average_state.s21_sum1);
@@ -253,6 +238,7 @@ dsp::~dsp()
             cublasDestroy(g1_state.cublas_handles[i]);
 
         // Destroy cuFFT plans
+        if (forwardLag[i]) cufftDestroy(forwardLag[i]);
         cufftDestroy(plans[i]);
         if (hasAllCorrelators())
             cufftDestroy(all_state.corr_plans[i]);
@@ -263,33 +249,28 @@ dsp::~dsp()
     }
 }
 
-// Set filtering window for digital processing
+// Creates a rectangular window with cutoff frequencies in MHz.
 void dsp::setFirwin(float cutoff_l, float cutoff_r, int dig_oversampling)
 {
-    makeFilterWindow(cutoff_l, cutoff_r, firwin, trace_length, total_length, dig_oversampling);
-}
-
-void dsp::setFirwin(hostvec_c window)
-{
-    firwin = window;
-}
-
-// Creates a rectangular window with specified cutoff frequencies for the further usage in a filter
-// Frequencies in MHz
-void dsp::makeFilterWindow(float cutoff_l, float cutoff_r, gpuvec_c& window, size_t trace_len, size_t total_len, int oversamp)
-{
-    using namespace std::complex_literals;
-    hostvec_c hFirwin(total_len);
-    float fs = 1250.f / (float)oversamp;
-    int l_idx = (int)std::roundf((float)trace_len / fs * cutoff_l);
-    int r_idx = (int)std::roundf((float)trace_len / fs * cutoff_r);
-    for (int i = 0; i < total_len; i++)
+    synchronize();
+    hostvec_c window(trace_length);
+    const float fs = 1250.f / static_cast<float>(dig_oversampling);
+    const auto left = static_cast<int>(std::roundf(static_cast<float>(trace_length) / fs * cutoff_l));
+    const auto right = static_cast<int>(std::roundf(static_cast<float>(trace_length) / fs * cutoff_r));
+    for (size_t i = 0; i < trace_length; ++i)
     {
-        int j = i % trace_len;
-        j = (j > trace_len / 2) ? j - int(trace_len) : j; // according to FFT frequency order
-        hFirwin[i] = ((j < l_idx) || (j > r_idx)) ? 0if : 1.0f + 0if;
+        const auto bin = static_cast<int>(i) -
+                         (i > trace_length / 2 ? static_cast<int>(trace_length) : 0);
+        window[i] = tcf(bin >= left && bin <= right ? 1.f : 0.f);
     }
-    window = hFirwin;
+    thrust::copy(window.begin(), window.end(), firwin.begin());
+}
+
+void dsp::setFirwin(const stdvec_c& window)
+{
+    synchronize();
+    const hostvec_c coefficients(window.begin(), window.end());
+    thrust::copy(coefficients.begin(), coefficients.end(), firwin.begin());
 }
 
 // Error handler
@@ -321,21 +302,22 @@ hostbuf dsp::getBuffer()
 
 void dsp::setIntermediateFrequency(float frequency, int oversampling)
 {
+    synchronize();
     const float pi = std::acos(-1.f);
     float ovs = static_cast<float>(oversampling);
-    const int trace_len = static_cast<int>(trace_length);
-    hostvec_c hDownConv(total_length);
+    hostvec_c hDownConv(trace_length);
     thrust::tabulate(hDownConv.begin(), hDownConv.end(),
-        [pi, ovs, frequency, trace_len] __host__(int i) -> tcf
+        [pi, ovs, frequency] __host__(size_t i) -> tcf
     {
-        float t = 0.8f * ovs * static_cast<float>(i % trace_len);
+        float t = 0.8f * ovs * static_cast<float>(i);
         return thrust::exp(tcf(0.f, -2.f * pi * frequency * t));
     });
-    downconversion_coeffs = hDownConv;
+    thrust::copy(hDownConv.begin(), hDownConv.end(), downconversion_coeffs.begin());
 }
 
 void dsp::setCorrDowncovertCoeffs(float freq1, float freq2, int oversampling)
 {
+    synchronize();
     const float pi = std::acos(-1.f);
     float ovs = static_cast<float>(oversampling);
     const int resampled_trace_len = static_cast<int>(resampled_trace_length);
@@ -358,28 +340,14 @@ void dsp::setCorrDowncovertCoeffs(float freq1, float freq2, int oversampling)
     corr_downconversion_coeffs2 = hDownConv;
 }
 
-void dsp::downconvert(gpuvec_c& data, int stream_num)
-{
-    Npp32fc* src = reinterpret_cast<Npp32fc*>(thrust::raw_pointer_cast(data.data()));
-    const Npp32fc* coef = reinterpret_cast<const Npp32fc*>(thrust::raw_pointer_cast(downconversion_coeffs.data()));
-    auto status = nppsMul_32fc_I_Ctx(coef, src, static_cast<int>(data.size()), streamContexts[stream_num]);
-    check_npp_error(status, "Error with downconversion");
-}
-
 void dsp::setDownConversionCalibrationParameters(int channel_num, float r, float phi,
     float offset_i, float offset_q)
 {
+    setCudaGraphReplay(false);
     a_qi[channel_num] = std::tan(phi);
     a_qq[channel_num] = 1 / (r * std::cos(phi));
     c_i[channel_num] = offset_i;
     c_q[channel_num] = offset_q;
-}
-
-// Applies down-conversion calibration to traces
-void dsp::applyDownConversionCalibration(gpuvec_c& data, cudaStream_t& stream, int channel_num)
-{
-    auto sync_exec_policy = thrust::cuda::par_nosync.on(stream);
-    thrust::for_each(sync_exec_policy, data.begin(), data.end(), calibration_functor(a_qi[channel_num], a_qq[channel_num], c_i[channel_num], c_q[channel_num]));
 }
 
 bool dsp::hasSecondField() const
@@ -389,7 +357,7 @@ bool dsp::hasSecondField() const
 
 bool dsp::hasG1() const
 {
-    return result_mode == ResultMode::AverageG1 || result_mode == ResultMode::AllCorrelators;
+    return result_mode == ResultMode::G1G2 || result_mode == ResultMode::AverageG1 || result_mode == ResultMode::AllCorrelators;
 }
 
 bool dsp::hasAllCorrelators() const
@@ -400,7 +368,7 @@ bool dsp::hasAllCorrelators() const
 void dsp::requireG1(const char *getter_name) const
 {
     if (!hasG1())
-        throw std::runtime_error(std::string(getter_name) + " requires result_mode='average_g1' or 'all_correlators'; current result_mode='" + resultModeName(result_mode) + "'");
+        throw std::runtime_error(std::string(getter_name) + " requires result_mode='average_g1', 'average_g1_g2' or 'all_correlators'; current result_mode='" + resultModeName(result_mode) + "'");
 }
 
 void dsp::requireAllCorrelators(const char *getter_name) const
@@ -412,18 +380,20 @@ void dsp::requireAllCorrelators(const char *getter_name) const
 // Fills with zeros the arrays for results output in the GPU memory
 void dsp::resetOutput()
 {
+    synchronize();
     for (int i = 0; i < num_streams; i++)
     {
         thrust::fill(average_state.subtraction_data1[i].begin(), average_state.subtraction_data1[i].end(), tcf(0));
         if (hasSecondField())
             thrust::fill(average_state.subtraction_data2[i].begin(), average_state.subtraction_data2[i].end(), tcf(0));
+        thrust::fill(g2[i].begin(), g2[i].end(), tcf(0.f));
+        for (auto* values : {&spectrum1[i], &spectrum2[i]})
+            thrust::fill(values->begin(), values->end(), thrust::complex<double>(0));
         if (hasG1())
             thrust::fill(g1_state.g1[i].begin(), g1_state.g1[i].end(), tcf(0));
         if (hasAllCorrelators())
         {
             thrust::fill(all_state.g1_annihilation[i].begin(), all_state.g1_annihilation[i].end(), tcf(0));
-            thrust::fill(all_state.g1_creation[i].begin(), all_state.g1_creation[i].end(), tcf(0));
-            thrust::fill(all_state.g1_reordered[i].begin(), all_state.g1_reordered[i].end(), tcf(0));
             thrust::fill(all_state.cross_power[i].begin(), all_state.cross_power[i].end(), tcf(0));
             thrust::fill(all_state.cross_spectrum[i].begin(), all_state.cross_spectrum[i].end(), tcf(0));
         }
@@ -436,87 +406,141 @@ int dsp::compute(const hostbuf buffer_ptr)
     switchStream();
 
     if (hasSecondField())
-    {
         copyDataFromBuffer(buffer_ptr, average_state.gpu_data_buf[stream_num], stream_num);
+    else
+        copyDataFromBuffer(buffer_ptr, average_state.gpu_data_buf_one[stream_num], stream_num);
+
+    if (processing_graphs[stream_num] != nullptr)
+        handleError(cudaGraphLaunch(processing_graphs[stream_num], streams[stream_num]));
+    else
+        enqueueProcessing(stream_num);
+    return stream_num;
+}
+
+void dsp::setCudaGraphReplay(bool enabled)
+{
+    if (enabled == isCudaGraphReplayEnabled())
+        return;
+
+    synchronize();
+    if (!enabled)
+    {
+        destroyProcessingGraphs();
+        return;
+    }
+
+    int stream_num = 0;
+    try
+    {
+        for (; stream_num < num_streams; ++stream_num)
+            captureProcessingGraph(stream_num);
+    }
+    catch (const std::exception& error)
+    {
+        destroyProcessingGraphs();
+        throw std::runtime_error("CUDA Graph setup failed on stream " +
+                                 std::to_string(stream_num) + ": " + error.what());
+    }
+}
+
+void dsp::captureProcessingGraph(int stream_num)
+{
+    const auto stream = streams[stream_num];
+    cudaGraph_t graph = nullptr;
+    handleError(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    try
+    {
+        enqueueProcessing(stream_num);
+    }
+    catch (...)
+    {
+        // End capture even if a kernel or library call invalidated it.
+        cudaStreamEndCapture(stream, &graph);
+        if (graph != nullptr)
+            cudaGraphDestroy(graph);
+        throw;
+    }
+    handleError(cudaStreamEndCapture(stream, &graph));
+    const auto status = cudaGraphInstantiate(&processing_graphs[stream_num], graph, 0);
+    cudaGraphDestroy(graph);
+    handleError(status);
+}
+
+void dsp::destroyProcessingGraphs() noexcept
+{
+    for (auto& graph : processing_graphs)
+    {
+        if (graph != nullptr)
+            cudaGraphExecDestroy(std::exchange(graph, nullptr));
+    }
+}
+
+void dsp::enqueueProcessing(int stream_num)
+{
+    if (hasSecondField())
+    {
         splitAndConvertDataToMillivolts(average_state.data1[stream_num], average_state.data2[stream_num], average_state.gpu_data_buf[stream_num], streams[stream_num]);
     }
     else
     {
-        copyDataFromBuffer(buffer_ptr, average_state.gpu_data_buf_one[stream_num], stream_num);
         splitAndConvertDataToMillivolts(average_state.data1[stream_num], average_state.gpu_data_buf_one[stream_num], streams[stream_num]);
     }
 
-    // Preprocessing Data 1
-    applyDownConversionCalibration(average_state.data1[stream_num], streams[stream_num], 0);
-    applyFilter(average_state.data1[stream_num], firwin, stream_num, trace_length, plans[stream_num]);
-    downconvert(average_state.data1[stream_num], stream_num);
-    resample(average_state.data1[stream_num], average_state.data1_resampled[stream_num], streams[stream_num]);
-    subtractDataFromOutput(average_state.subtraction_trace1, average_state.data1_resampled[stream_num], stream_num);
-    addDataToOutput(average_state.data1_resampled[stream_num], average_state.subtraction_data1[stream_num], stream_num);
-    if (hasAllCorrelators())
-    {
-        thrust::transform(thrust::cuda::par_nosync.on(streams[stream_num]),
-            average_state.data1_resampled[stream_num].begin(), average_state.data1_resampled[stream_num].end(),
-            all_state.data1_resampled_conj[stream_num].begin(),
-            complex_conjugate());
-    }
-
-    // Preprocessing Data 2
+    // Each stream overwrites the raw buffer before using it again. The later
+    // in-place spectrum FFT can reuse that buffer at resampling factor one.
+    auto& processed1 = oversampling == 1 ? average_state.data1[stream_num] : average_state.data1_resampled[stream_num];
+    applyFilter(average_state.data1[stream_num], stream_num);
+    accumulateFiltered(average_state.data1[stream_num], processed1, average_state.subtraction_trace1,
+                       average_state.subtraction_data1[stream_num], stream_num);
+    auto& processed2 = oversampling == 1 ? average_state.data2[stream_num] : average_state.data2_resampled[stream_num];
     if (hasSecondField())
     {
-        applyDownConversionCalibration(average_state.data2[stream_num], streams[stream_num], 1);
-        applyFilter(average_state.data2[stream_num], firwin, stream_num, trace_length, plans[stream_num]);
-        downconvert(average_state.data2[stream_num], stream_num);
-        resample(average_state.data2[stream_num], average_state.data2_resampled[stream_num], streams[stream_num]);
-        subtractDataFromOutput(average_state.subtraction_trace2, average_state.data2_resampled[stream_num], stream_num);
-        addDataToOutput(average_state.data2_resampled[stream_num], average_state.subtraction_data2[stream_num], stream_num);
-        if (hasG1())
-        {
-            thrust::transform(thrust::cuda::par_nosync.on(streams[stream_num]),
-                average_state.data2_resampled[stream_num].begin(), average_state.data2_resampled[stream_num].end(),
-                g1_state.data2_resampled_conj[stream_num].begin(),
-                complex_conjugate());
-        }
+        applyFilter(average_state.data2[stream_num], stream_num);
+        accumulateFiltered(average_state.data2[stream_num], processed2, average_state.subtraction_trace2,
+                           average_state.subtraction_data2[stream_num], stream_num);
     }
 
     if (hasG1())
-        calculateG1gemm(average_state.data1_resampled[stream_num], g1_state.data2_resampled_conj[stream_num], g1_state.g1[stream_num], g1_state.cublas_handles[stream_num], op_n, op_t); // <S1* S2>
+        accumulateMatrix(processed1, processed2, g1_state.g1[stream_num],
+                       g1_state.cublas_handles[stream_num], CUBLAS_OP_C);
+    if (lagOnly())
+        accumulateLags(processed1, processed2, stream_num);
+    if (result_mode == ResultMode::G1G2)
+        calculateG2gemm(processed1, processed2, power[stream_num], g2[stream_num],
+                        streams[stream_num], g1_state.cublas_handles[stream_num]);
     if (hasAllCorrelators())
     {
-        calculateG1gemm(average_state.data1_resampled[stream_num], average_state.data2_resampled[stream_num], all_state.g1_annihilation[stream_num], g1_state.cublas_handles[stream_num], op_n, op_t); // <S1 S2>
-        calculateG1gemm(g1_state.data2_resampled_conj[stream_num], all_state.data1_resampled_conj[stream_num], all_state.g1_creation[stream_num], g1_state.cublas_handles[stream_num], op_n, op_t); // <S1* S2*>
-        calculateG1gemm(g1_state.data2_resampled_conj[stream_num], average_state.data1_resampled[stream_num], all_state.g1_reordered[stream_num], g1_state.cublas_handles[stream_num], op_n, op_t); // <S1* S2*>
+        accumulateMatrix(processed1, processed2, all_state.g1_annihilation[stream_num],
+                       g1_state.cublas_handles[stream_num], CUBLAS_OP_T);
 
         // Cross-power: conj(data1_resampled) * data2_resampled
         auto cross_power_begin = thrust::make_zip_iterator(
-            average_state.data1_resampled[stream_num].begin(),
-            average_state.data2_resampled[stream_num].begin(),
+            processed1.begin(),
+            processed2.begin(),
             all_state.cross_power[stream_num].begin());
         auto cross_power_end = thrust::make_zip_iterator(
-            average_state.data1_resampled[stream_num].end(),
-            average_state.data2_resampled[stream_num].end(),
+            processed1.end(),
+            processed2.end(),
             all_state.cross_power[stream_num].end());
         thrust::for_each(thrust::cuda::par_nosync.on(streams[stream_num]),
             cross_power_begin, cross_power_end,
             thrust::make_zip_function(cross_corr_accum_functor()));
 
         // Cross-spectrum: conj(fft(data1_resampled)) * fft(data2_resampled)
-        calculateFFT(average_state.data1_resampled[stream_num], stream_num, CUFFT_FORWARD, all_state.corr_plans[stream_num]);
-        calculateFFT(average_state.data2_resampled[stream_num], stream_num, CUFFT_FORWARD, all_state.corr_plans[stream_num]);
+        calculateFFT(processed1, stream_num, CUFFT_FORWARD, all_state.corr_plans[stream_num]);
+        calculateFFT(processed2, stream_num, CUFFT_FORWARD, all_state.corr_plans[stream_num]);
         auto cross_spectrum_begin = thrust::make_zip_iterator(
-            average_state.data1_resampled[stream_num].begin(),
-            average_state.data2_resampled[stream_num].begin(),
+            processed1.begin(),
+            processed2.begin(),
             all_state.cross_spectrum[stream_num].begin());
         auto cross_spectrum_end = thrust::make_zip_iterator(
-            average_state.data1_resampled[stream_num].end(),
-            average_state.data2_resampled[stream_num].end(),
+            processed1.end(),
+            processed2.end(),
             all_state.cross_spectrum[stream_num].end());
         thrust::for_each(thrust::cuda::par_nosync.on(streams[stream_num]),
             cross_spectrum_begin, cross_spectrum_end,
             thrust::make_zip_function(cross_corr_accum_functor()));
     }
-
-    return stream_num;
 }
 
 void dsp::waitInputCopy(int stream_num)
@@ -557,40 +581,58 @@ void dsp::copyDataFromBuffer(const hostbuf buffer_ptr,
     handleError(cudaEventRecord(input_copy_done[stream_num], streams[stream_num]));
 }
 
-// Converts bytes into 32-bit floats with mV dimensionality
+// Converts bytes to millivolts and applies IQ calibration before filtering.
 void dsp::splitAndConvertDataToMillivolts(gpuvec_c& data_left, gpuvec_c& data_right, const gpubuf& gpu_buf, const cudaStream_t& stream)
 {
     auto begin = thrust::make_zip_iterator(gpu_buf.begin(), data_left.begin(), data_right.begin());
     auto end = thrust::make_zip_iterator(gpu_buf.end(), data_left.end(), data_right.end());
+    const calibration_functor left(a_qi[0], a_qq[0], c_i[0], c_q[0]);
+    const calibration_functor right(a_qi[1], a_qq[1], c_i[1], c_q[1]);
     thrust::for_each(thrust::cuda::par_nosync.on(stream),
-        begin, end, thrust::make_zip_function(millivolts_functor(scale)));
+        begin, end, thrust::make_zip_function(millivolts_functor(scale, left, right)));
 }
 
 void dsp::splitAndConvertDataToMillivolts(gpuvec_c& data, const gpubuf_one& gpu_buf, const cudaStream_t& stream)
 {
     auto begin = thrust::make_zip_iterator(gpu_buf.begin(), data.begin());
     auto end = thrust::make_zip_iterator(gpu_buf.end(), data.end());
+    const calibration_functor calibration(a_qi[0], a_qq[0], c_i[0], c_q[0]);
     thrust::for_each(thrust::cuda::par_nosync.on(stream),
-        begin, end, thrust::make_zip_function(millivolts_one_functor(scale)));
+        begin, end, thrust::make_zip_function(millivolts_one_functor(scale, calibration)));
+}
+
+__global__ void multiplyFilterWindow(tcf* data, const tcf* window, size_t trace_length, size_t segment_count)
+{
+    const size_t bin = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (bin >= trace_length)
+        return;
+
+    const auto coefficient = window[bin];
+    for (size_t segment = blockIdx.y; segment < segment_count; segment += gridDim.y)
+    {
+        const auto index = segment * trace_length + bin;
+        data[index] = data[index] * coefficient;
+    }
 }
 
 // Applies the filter with the specified window to the data using FFT convolution
-void dsp::applyFilter(gpuvec_c& data, const gpuvec_c& window, int stream_num, size_t length, cufftHandle& plan)
+void dsp::applyFilter(gpuvec_c& data, int stream_num)
 {
+    const auto plan = plans[stream_num];
     // Step 1. Take FFT of each segment
-    cufftComplex* cufft_data = reinterpret_cast<cufftComplex*>(thrust::raw_pointer_cast(data.data()));
+    auto* samples = thrust::raw_pointer_cast(data.data());
+    auto* cufft_data = reinterpret_cast<cufftComplex*>(samples);
     auto cufftstat = cufftExecC2C(plan, cufft_data, cufft_data, CUFFT_FORWARD);
     check_cufft_error(cufftstat, "Error executing cufft");
     // Step 2. Multiply each segment by a window
-    thrust::transform(thrust::cuda::par_nosync.on(streams[stream_num]),
-        data.begin(), data.end(), window.begin(), data.begin(), thrust::multiplies<tcf>());
+    constexpr size_t threads = 128;
+    const dim3 blocks((trace_length + threads - 1) / threads, std::min(batch_size, size_t{65535}));
+    multiplyFilterWindow<<<blocks, threads, 0, streams[stream_num]>>>(
+        samples, thrust::raw_pointer_cast(firwin.data()), trace_length, batch_size);
+    handleError(cudaGetLastError());
     // Step 3. Take inverse FFT of each segment
-    cufftExecC2C(plan, cufft_data, cufft_data, CUFFT_INVERSE);
-    check_cufft_error(cufftstat, "Error executing cufft");
-    // Step 4. Normalize the FFT for the output to equal the input
-    thrust::transform(thrust::cuda::par_nosync.on(streams[stream_num]),
-        data.begin(), data.end(), thrust::constant_iterator<tcf>(1.f / static_cast<float>(length)),
-        data.begin(), thrust::multiplies<tcf>());
+    check_cufft_error(cufftExecC2C(plan, cufft_data, cufft_data, CUFFT_INVERSE),
+                      "Error executing inverse FFT");
 }
 
 void dsp::calculateFFT(gpuvec_c& data, int stream_num, int direction, cufftHandle& plan)
@@ -600,124 +642,325 @@ void dsp::calculateFFT(gpuvec_c& data, int stream_num, int direction, cufftHandl
     check_cufft_error(cufftstat, "Error executing cufft");
 }
 
-// Sums newly processed data with previous data for averaging
-void dsp::addDataToOutput(const gpuvec_c& data, gpuvec_c& output, int stream_num)
+template <int Factor>
+__global__ void finishFiltered(const tcf* filtered, const tcf* oscillator, const tcf* subtraction,
+                               tcf* processed, tcf* accumulated, size_t count,
+                               size_t resampled_length, float fft_scale)
 {
-    const Npp32fc* src = reinterpret_cast<const Npp32fc*>(thrust::raw_pointer_cast(data.data()));
-    Npp32fc* dst = reinterpret_cast<Npp32fc*>(thrust::raw_pointer_cast(output.data()));
-    auto status = nppsAdd_32fc_I_Ctx(src, dst, data.size(), streamContexts[stream_num]);
-    check_npp_error(status, "Error adding two vectors");
+    for (size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         sample < count; sample += static_cast<size_t>(blockDim.x) * gridDim.x)
+    {
+        const size_t first = sample * Factor;
+        const size_t phase_index = (sample % resampled_length) * Factor;
+        auto value = (filtered[first] * fft_scale) * oscillator[phase_index];
+        for (int j = 1; j < Factor; ++j)
+        {
+            const size_t i = first + j;
+            value += (filtered[i] * fft_scale) * oscillator[phase_index + j];
+        }
+        value = value / static_cast<float>(Factor) - subtraction[sample];
+        accumulated[sample] += value;
+        processed[sample] = value;
+    }
 }
 
-// Subtracts newly processed data from previous data
-void dsp::subtractDataFromOutput(const gpuvec_c& data, gpuvec_c& output, int stream_num)
+void dsp::accumulateFiltered(const gpuvec_c& filtered, gpuvec_c& processed, const gpuvec_c& subtraction,
+                             gpuvec_c& accumulated, int stream_num)
 {
-    const Npp32fc* src = reinterpret_cast<const Npp32fc*>(thrust::raw_pointer_cast(data.data()));
-    Npp32fc* dst = reinterpret_cast<Npp32fc*>(thrust::raw_pointer_cast(output.data()));
-    auto status = nppsSub_32fc_I_Ctx(src, dst, data.size(), streamContexts[stream_num]);
-    check_npp_error(status, "Error subtracting two vectors");
-}
-
-void dsp::resample(const gpuvec_c& traces, gpuvec_c& resampled_traces, const cudaStream_t& stream)
-{
-    using iter = gpuvec_c::const_iterator;
+    constexpr size_t threads = 256;
+    const auto blocks = std::min((resampled_total_length + threads - 1) / threads, size_t{65535});
+    const auto ptr = [](auto& data) { return thrust::raw_pointer_cast(data.data()); };
+    const float fft_scale = 1.f / static_cast<float>(trace_length);
+    const auto launch = [&]<int Factor>()
+    {
+        finishFiltered<Factor><<<blocks, threads, 0, streams[stream_num]>>>(
+            ptr(filtered), ptr(downconversion_coeffs), ptr(subtraction), ptr(processed),
+            ptr(accumulated), resampled_total_length, resampled_trace_length, fft_scale);
+    };
     switch (oversampling)
     {
-    case 1:
-        thrust::copy(thrust::cuda::par_nosync.on(stream), traces.begin(), traces.end(), resampled_traces.begin());
-        break;
-    case 2:
-    {
-        strided_range<iter> t1(traces.begin(), traces.end(), oversampling);
-        strided_range<iter> t2(traces.begin() + 1, traces.end(), oversampling);
-        auto beginning = thrust::make_zip_iterator(t1.begin(), t2.begin());
-        auto end = thrust::make_zip_iterator(t1.end(), t2.end());
-        thrust::transform(thrust::cuda::par_nosync.on(stream), beginning, end, resampled_traces.begin(),
-            thrust::make_zip_function(downsample2_functor()));
-        break;
+        case 1: launch.template operator()<1>(); break;
+        case 2: launch.template operator()<2>(); break;
+        case 4: launch.template operator()<4>(); break;
+        default: throw std::runtime_error("Unsupported second oversampling");
     }
-    case 4:
-    {
-        strided_range<iter> t1(traces.begin(), traces.end(), oversampling);
-        strided_range<iter> t2(traces.begin() + 1, traces.end(), oversampling);
-        strided_range<iter> t3(traces.begin() + 2, traces.end(), oversampling);
-        strided_range<iter> t4(traces.begin() + 3, traces.end(), oversampling);
-        auto beginning = thrust::make_zip_iterator(t1.begin(), t2.begin(), t3.begin(), t4.begin());
-        auto end = thrust::make_zip_iterator(t1.end(), t2.end(), t3.end(), t4.end());
-        thrust::transform(thrust::cuda::par_nosync.on(stream), beginning, end, resampled_traces.begin(),
-            thrust::make_zip_function(downsample4_functor()));
-        break;
-    }
-    default:
-        throw std::runtime_error("Unsupported second oversampling");
-    }
+    handleError(cudaGetLastError());
 }
 
-void dsp::calculateG1gemm(gpuvec_c& data1, gpuvec_c& data2, gpuvec_c& output, cublasHandle_t& handle, cublasOperation_t& op_1, cublasOperation_t& op_2)
+void dsp::accumulateMatrix(const gpuvec_c& data1, const gpuvec_c& data2, gpuvec_c& output,
+                          cublasHandle_t handle, cublasOperation_t right_op)
 {
     using namespace std::string_literals;
     // Compute correlation for the signal and add it to the output
     auto cublas_status = cublasCgemm3m(handle,
-        op_1, op_2, resampled_trace_length, resampled_trace_length, batch_size,
-        &alpha, reinterpret_cast<cuComplex*>(thrust::raw_pointer_cast(data1.data())), resampled_trace_length,
-        reinterpret_cast<cuComplex*>(thrust::raw_pointer_cast(data2.data())), resampled_trace_length,
+        CUBLAS_OP_N, right_op, resampled_trace_length, resampled_trace_length, batch_size,
+        &alpha, reinterpret_cast<const cuComplex*>(thrust::raw_pointer_cast(data1.data())), resampled_trace_length,
+        reinterpret_cast<const cuComplex*>(thrust::raw_pointer_cast(data2.data())), resampled_trace_length,
         &beta, reinterpret_cast<cuComplex*>(thrust::raw_pointer_cast(output.data())), resampled_trace_length);
     // Check for errors
     check_cublas_error(cublas_status,
-        "Error of rank-1 update (data) with code #"s + std::to_string(cublas_status));
+        "Error in correlator matrix multiplication");
 }
 
 void dsp::calculateG2gemm(gpuvec_c& data_1, gpuvec_c& data_2, gpuvec_c& cross_power, gpuvec_c& output, const cudaStream_t& stream, cublasHandle_t& handle)
 {
     thrust::transform(thrust::cuda::par_nosync.on(stream),
         data_1.begin(), data_1.end(), data_2.begin(), cross_power.begin(), cross_power_functor());
-    // Calculating G2 as two-time cross power correlation
-    auto cublas_status = cublasCgemm3m(handle,
-        CUBLAS_OP_N, CUBLAS_OP_T, resampled_trace_length, resampled_trace_length, batch_size,
-        &alpha,
-        reinterpret_cast<cuComplex*>(thrust::raw_pointer_cast(cross_power.data())), resampled_trace_length,
-        reinterpret_cast<cuComplex*>(thrust::raw_pointer_cast(cross_power.data())), resampled_trace_length,
-        &beta,
-        reinterpret_cast<cuComplex*>(thrust::raw_pointer_cast(output.data())), resampled_trace_length);
-    // Check for errors
-    using namespace std::string_literals;
-    check_cublas_error(cublas_status,
-        "Error of rank-2 update (data) with code #"s + std::to_string(cublas_status));
+    // Both factors are cross-power from the same segment.
+    accumulateMatrix(cross_power, cross_power, output, handle, CUBLAS_OP_T);
 }
 
-template <typename T>
-thrust::host_vector<T> dsp::getCumulativeTrace(const thrust::device_vector<T>* traces, const T divisor)
+// Zero padding prevents products across segment boundaries.
+__global__ void padLagInputs(const tcf* a, const tcf* b, tcf* x, tcf* y, size_t n, size_t count)
 {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    size_t dst = i + (i / n) * n;
+    x[dst] = y ? a[i] : thrust::conj(a[i]) * b[i];
+    x[dst+n] = tcf(0);
+    if (y)
+    {
+        y[dst] = b[i];
+        y[dst+n] = tcf(0);
+    }
+}
+
+// For the unconjugated power product the second factor is P(-f).
+__global__ void accumulateSpectrum(const tcf* x, const tcf* y, thrust::complex<double>* sum, size_t width, size_t batch)
+{
+    size_t f = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (f >= width) return;
+    size_t reverse = f ? width - f : 0;
+    thrust::complex<double> total(0);
+    for (size_t base = blockIdx.y * width; base < width * batch; base += gridDim.y * width)
+        total += thrust::complex<double>(x[base+f] * (y ? thrust::conj(y[base+f]) : x[base+reverse]));
+    sum[blockIdx.y * width + f] += total;
+}
+
+void dsp::accumulateLags(const gpuvec_c& a, const gpuvec_c& b, int s)
+{
+    const size_t n = resampled_trace_length;
+    auto* x = thrust::raw_pointer_cast(paddedA[s].data());
+    auto* y = thrust::raw_pointer_cast(paddedB[s].data());
+    for (int order = 1; order <= (result_mode == ResultMode::G1G2Tau ? 2 : 1); ++order)
+    {
+        auto* other = order == 1 ? y : nullptr;
+        auto& spectrum = order == 1 ? spectrum1[s] : spectrum2[s];
+        padLagInputs<<<(resampled_total_length+255)/256,256,0,streams[s]>>>(
+            thrust::raw_pointer_cast(a.data()), thrust::raw_pointer_cast(b.data()), x, other, n, resampled_total_length);
+        handleError(cudaGetLastError());
+        calculateFFT(paddedA[s], s, CUFFT_FORWARD, forwardLag[s]);
+        if (other) calculateFFT(paddedB[s], s, CUFFT_FORWARD, forwardLag[s]);
+        accumulateSpectrum<<<dim3((2*n+255)/256, lagTiles()),256,0,streams[s]>>>(
+            x, other, thrust::raw_pointer_cast(spectrum.data()), 2*n, batch_size);
+        handleError(cudaGetLastError());
+    }
+}
+
+struct StreamTracePointers
+{
+    const tcf* traces[num_streams];
+
+    __device__ tcf sumFrom(tcf value, size_t index, int first_stream) const
+    {
+        for (int stream = first_stream; stream < num_streams; ++stream)
+            value += traces[stream][index];
+        return value;
+    }
+
+    __device__ tcf sum(size_t index) const
+    {
+        return sumFrom(traces[0][index], index, 1);
+    }
+};
+
+static StreamTracePointers tracePointers(const gpuvec_c* traces)
+{
+    StreamTracePointers pointers{};
+    for (int stream = 0; stream < num_streams; ++stream)
+        pointers.traces[stream] = thrust::raw_pointer_cast(traces[stream].data());
+    return pointers;
+}
+
+__global__ void reduceCorrelator(StreamTracePointers traces,
+                                 tcf* result, size_t count, tcf divisor, float iterations,
+                                 size_t transpose_side, bool conjugate)
+{
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += static_cast<size_t>(blockDim.x) * gridDim.x)
+    {
+        const size_t src = transpose_side ? i % transpose_side * transpose_side + i / transpose_side : i;
+        auto value = traces.sumFrom(tcf(0.f), src, 0) / divisor;
+        if (conjugate)
+            value = thrust::conj(value);
+        result[i] = value / iterations;
+    }
+}
+
+void dsp::requireG2Matrix() const
+{
+    if (result_mode != ResultMode::G1G2)
+        throw std::runtime_error("G2 matrix requires result_mode='average_g1_g2'");
+}
+
+void dsp::readG2(std::complex<float>* output, float iterations)
+{
+    requireG2Matrix();
     synchronize();
-    thrust::device_vector<T> tmp(traces[0].size(), T(0));
-    for (int i = 0; i < num_streams; i++)
-        thrust::transform(traces[i].begin(), traces[i].end(), tmp.begin(), tmp.begin(), thrust::plus<T>());
-    thrust::host_vector<T> tmp_host = tmp;
-    thrust::transform(tmp_host.begin(), tmp_host.end(), tmp_host.begin(), [divisor](T x) { return x / divisor; });
-    return tmp_host;
+    copyCorrelator(g2, output, iterations);
+}
+
+__global__ void diagonalMeans(StreamTracePointers matrices, tcf* output, size_t n, float segments)
+{
+    size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    thrust::complex<double> sum(0);
+    for (size_t t = 0; t < n-k; ++t)
+        sum += thrust::complex<double>(matrices.sum(t*n+t+k));
+    output[k] = tcf(sum / (double(segments) * (n-k)));
+}
+
+// Combine independent batch stripes only when the caller requests a curve.
+struct SpectrumPointers
+{
+    const thrust::complex<double>* traces[num_streams];
+};
+
+__global__ void mergeSpectra(SpectrumPointers spectra, tcf* output, size_t width,
+                             size_t tiles, double segments)
+{
+    size_t f = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (f >= width) return;
+    thrust::complex<double> sum(0);
+    for (size_t tile = 0; tile < tiles; ++tile)
+        for (int stream = 0; stream < num_streams; ++stream)
+            sum += spectra.traces[stream][tile * width + f];
+    output[f] = tcf(sum / segments);
+}
+
+void dsp::readLag(std::complex<float>* output, float iterations, bool second)
+{
+    const size_t n = resampled_trace_length;
+    if (!lagOnly())
+    {
+        if (second) requireG2Matrix();
+        else requireG1("get_g1_tau_array");
+    }
+    else if (second && result_mode != ResultMode::G1G2Tau)
+        throw std::runtime_error("G2 delays require result_mode='g1_g2_tau' or 'average_g1_g2'");
+    synchronize();
+    auto& scratch = g1_state.readback;
+    scratch.resize(lagOnly() ? 2*n : n);
+    auto* dst = thrust::raw_pointer_cast(scratch.data());
+    if (lagOnly())
+    {
+        SpectrumPointers spectra{};
+        for (int i = 0; i < num_streams; ++i)
+            spectra.traces[i] = thrust::raw_pointer_cast((second ? spectrum2[i] : spectrum1[i]).data());
+        mergeSpectra<<<(2*n+255)/256,256>>>(spectra,
+            dst, 2*n, lagTiles(), double(batch_size) * iterations);
+        handleError(cudaGetLastError());
+        calculateFFT(scratch, 0, CUFFT_INVERSE, inverseLag);
+    }
+    else
+    {
+        diagonalMeans<<<(n+255)/256,256>>>(tracePointers(second ? g2 : g1_state.g1), dst, n, batch_size * iterations);
+        handleError(cudaGetLastError());
+    }
+    handleError(cudaMemcpy(output, dst, n*sizeof(tcf), cudaMemcpyDeviceToHost));
+    if (lagOnly())
+        for (size_t k = 0; k < n; ++k)
+            output[k] /= float(2*n*(n-k));
+}
+
+hostvec_c dsp::getCumulativeTrace(const gpuvec_c* traces)
+{
+    hostvec_c result(traces[0].size());
+    copyCorrelator(traces, result.data(), 1.f);
+    return result;
+}
+
+void dsp::copyCorrelator(const gpuvec_c* traces, void* output, float iterations,
+                         size_t transpose_side, bool conjugate)
+{
+    const size_t count = traces[0].size();
+    g1_state.readback.resize(count);
+    constexpr size_t threads = 256;
+    const auto blocks = std::min((count + threads - 1) / threads, size_t{65535});
+    auto* scratch = thrust::raw_pointer_cast(g1_state.readback.data());
+    reduceCorrelator<<<blocks, threads>>>(tracePointers(traces), scratch, count, tcf(batch_size),
+                                         iterations, transpose_side, conjugate);
+    handleError(cudaGetLastError());
+    handleError(cudaMemcpy(output, scratch, count * sizeof(tcf), cudaMemcpyDeviceToHost));
 }
 
 hostvec_c dsp::getG1Result()
 {
     requireG1("get_g1_correlator");
-    return getCumulativeTrace(g1_state.g1, tcf(batch_size));
+    synchronize();
+    return getCumulativeTrace(g1_state.g1);
 }
 
 std::tuple<hostvec_c, hostvec_c, hostvec_c> dsp::getG1OtherResults()
 {
     requireAllCorrelators("get_g1_other_correlators");
-    return {
-        getCumulativeTrace(all_state.g1_reordered, tcf(batch_size)),
-        getCumulativeTrace(all_state.g1_creation, tcf(batch_size)),
-        getCumulativeTrace(all_state.g1_annihilation, tcf(batch_size))
-    };
+    const auto main = getG1Result();
+    auto annihilation = getCumulativeTrace(all_state.g1_annihilation);
+    hostvec_c reordered(main.size());
+    hostvec_c creation(annihilation.size());
+    const auto side = static_cast<size_t>(resampled_trace_length);
+    // Both getter paths expose the native column-major buffers as row-major matrices.
+    // Tile the transpose so the strided input lines stay in cache for nearby outputs.
+    constexpr size_t tile = 32;
+    for (size_t row_start = 0; row_start < side; row_start += tile)
+    {
+        const auto row_end = std::min(row_start + tile, side);
+        for (size_t col_start = 0; col_start < side; col_start += tile)
+        {
+            const auto col_end = std::min(col_start + tile, side);
+            for (size_t row = row_start; row < row_end; ++row)
+            {
+                for (size_t col = col_start; col < col_end; ++col)
+                {
+                    const auto dst = row * side + col;
+                    const auto src = col * side + row;
+                    reordered[dst] = main[src];
+                    creation[dst] = thrust::conj(annihilation[src]);
+                }
+            }
+        }
+    }
+    return {std::move(reordered), std::move(creation), std::move(annihilation)};
+}
+
+int dsp::getG1ReadbackSide(bool other) const
+{
+    if (other)
+        requireAllCorrelators("get_g1_other_correlators_array");
+    else
+        requireG1("get_g1_correlator_array");
+    return static_cast<int>(resampled_trace_length);
+}
+
+void dsp::readG1(std::complex<float>* output, float iterations)
+{
+    static_assert(sizeof(tcf) == sizeof(std::complex<float>));
+    requireG1("get_g1_correlator_array");
+    synchronize();
+    copyCorrelator(g1_state.g1, output, iterations);
+}
+
+void dsp::readG1Other(std::complex<float>* output, float iterations)
+{
+    requireAllCorrelators("get_g1_other_correlators_array");
+    synchronize();
+    copyCorrelator(g1_state.g1, output, iterations, resampled_trace_length);
+    copyCorrelator(all_state.g1_annihilation, output + out_size, iterations, resampled_trace_length, true);
+    copyCorrelator(all_state.g1_annihilation, output + 2 * out_size, iterations);
 }
 
 __global__ void sumTracesReduce(
-    const tcf* __restrict__ t_s1,
-    const tcf* __restrict__ t_s2,
-    const tcf* __restrict__ t_s3,
-    const tcf* __restrict__ t_s4,
+    StreamTracePointers traces,
     tcf* __restrict__ output,
     int trace_length,
     int batch_size)
@@ -729,7 +972,7 @@ __global__ void sumTracesReduce(
     for (int i = threadIdx.x; i < batch_size; i += blockDim.x)
     {
         int glob_idx = i * trace_length + idx;
-        local += t_s1[glob_idx] + t_s2[glob_idx] + t_s3[glob_idx] + t_s4[glob_idx];
+        local += traces.sum(glob_idx);
     }
 
     extern __shared__ tcf smem[];
@@ -747,14 +990,8 @@ __global__ void sumTracesReduce(
 }
 
 __global__ void s21Reduce(
-    const tcf* __restrict__ s1_0,
-    const tcf* __restrict__ s1_1,
-    const tcf* __restrict__ s1_2,
-    const tcf* __restrict__ s1_3,
-    const tcf* __restrict__ s2_0,
-    const tcf* __restrict__ s2_1,
-    const tcf* __restrict__ s2_2,
-    const tcf* __restrict__ s2_3,
+    StreamTracePointers field1,
+    StreamTracePointers field2,
     float2* __restrict__ out1,
     float2* __restrict__ out2,
     size_t n)
@@ -766,11 +1003,11 @@ __global__ void s21Reduce(
          i < n;
          i += static_cast<size_t>(blockDim.x) * gridDim.x)
     {
-        tcf v1 = s1_0[i] + s1_1[i] + s1_2[i] + s1_3[i];
+        tcf v1 = field1.sum(i);
         local1.x += v1.real();
         local1.y += v1.imag();
 
-        tcf v2 = s2_0[i] + s2_1[i] + s2_2[i] + s2_3[i];
+        tcf v2 = field2.sum(i);
         local2.x += v2.real();
         local2.y += v2.imag();
     }
@@ -803,10 +1040,7 @@ __global__ void s21Reduce(
 }
 
 __global__ void s21ReduceOne(
-    const tcf* __restrict__ s1_0,
-    const tcf* __restrict__ s1_1,
-    const tcf* __restrict__ s1_2,
-    const tcf* __restrict__ s1_3,
+    StreamTracePointers field1,
     float2* __restrict__ out,
     size_t n)
 {
@@ -816,7 +1050,7 @@ __global__ void s21ReduceOne(
          i < n;
          i += static_cast<size_t>(blockDim.x) * gridDim.x)
     {
-        tcf v = s1_0[i] + s1_1[i] + s1_2[i] + s1_3[i];
+        tcf v = field1.sum(i);
         local.x += v.real();
         local.y += v.imag();
     }
@@ -849,10 +1083,7 @@ std::pair<stdvec_c, stdvec_c> dsp::getAverageField()
     stdvec_c h_tmp1(length);
     stdvec_c h_tmp2(hasSecondField() ? length : 0);
     sumTracesReduce<<<length, 256, 256 * sizeof(tcf)>>>(
-        thrust::raw_pointer_cast(average_state.subtraction_data1[0].data()),
-        thrust::raw_pointer_cast(average_state.subtraction_data1[1].data()),
-        thrust::raw_pointer_cast(average_state.subtraction_data1[2].data()),
-        thrust::raw_pointer_cast(average_state.subtraction_data1[3].data()),
+        tracePointers(average_state.subtraction_data1),
         thrust::raw_pointer_cast(average_state.tmp1.data()), length, batch_size);
     handleError(cudaGetLastError());
     // Copy reduced averages to host vectors.
@@ -860,10 +1091,7 @@ std::pair<stdvec_c, stdvec_c> dsp::getAverageField()
     if (hasSecondField())
     {
         sumTracesReduce<<<length, 256, 256 * sizeof(tcf)>>>(
-            thrust::raw_pointer_cast(average_state.subtraction_data2[0].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data2[1].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data2[2].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data2[3].data()),
+            tracePointers(average_state.subtraction_data2),
             thrust::raw_pointer_cast(average_state.tmp2.data()), length, batch_size);
         handleError(cudaGetLastError());
         handleError(cudaMemcpy(h_tmp2.data(), thrust::raw_pointer_cast(average_state.tmp2.data()), length * sizeof(tcf), cudaMemcpyDeviceToHost));
@@ -890,14 +1118,8 @@ std::pair<std::complex<float>, std::complex<float>> dsp::getS21()
     if (hasSecondField())
     {
         s21Reduce<<<blocks, threads>>>(
-            thrust::raw_pointer_cast(average_state.subtraction_data1[0].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data1[1].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data1[2].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data1[3].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data2[0].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data2[1].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data2[2].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data2[3].data()),
+            tracePointers(average_state.subtraction_data1),
+            tracePointers(average_state.subtraction_data2),
             average_state.s21_sum1,
             average_state.s21_sum2,
             n);
@@ -905,10 +1127,7 @@ std::pair<std::complex<float>, std::complex<float>> dsp::getS21()
     else
     {
         s21ReduceOne<<<blocks, threads>>>(
-            thrust::raw_pointer_cast(average_state.subtraction_data1[0].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data1[1].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data1[2].data()),
-            thrust::raw_pointer_cast(average_state.subtraction_data1[3].data()),
+            tracePointers(average_state.subtraction_data1),
             average_state.s21_sum1,
             n);
     }
@@ -934,10 +1153,7 @@ hostvec_c dsp::getCrossPower()
     const int length = getResampledTraceLength();
     stdvec_c h_cross_power(length);
     sumTracesReduce<<<length, 256, 256 * sizeof(tcf)>>>(
-        thrust::raw_pointer_cast(all_state.cross_power[0].data()),
-        thrust::raw_pointer_cast(all_state.cross_power[1].data()),
-        thrust::raw_pointer_cast(all_state.cross_power[2].data()),
-        thrust::raw_pointer_cast(all_state.cross_power[3].data()),
+        tracePointers(all_state.cross_power),
         thrust::raw_pointer_cast(all_state.tmp_cross.data()),
         length,
         batch_size);
@@ -953,10 +1169,7 @@ hostvec_c dsp::getCrossSpectrum()
     const int length = getResampledTraceLength();
     stdvec_c h_cross_spectrum(length);
     sumTracesReduce<<<length, 256, 256 * sizeof(tcf)>>>(
-        thrust::raw_pointer_cast(all_state.cross_spectrum[0].data()),
-        thrust::raw_pointer_cast(all_state.cross_spectrum[1].data()),
-        thrust::raw_pointer_cast(all_state.cross_spectrum[2].data()),
-        thrust::raw_pointer_cast(all_state.cross_spectrum[3].data()),
+        tracePointers(all_state.cross_spectrum),
         thrust::raw_pointer_cast(all_state.tmp_cross.data()),
         length,
         batch_size);
@@ -1009,14 +1222,16 @@ int dsp::getOutSize()
 
 void dsp::setAmplitude(int ampl)
 {
+    setCudaGraphReplay(false);
     scale = static_cast<float>(ampl) / 128.f; // max int8 is 127
 }
 
 void dsp::setSubtractionTrace(hostvec_c trace[num_channels])
 {
-    average_state.subtraction_trace1 = trace[0];
+    synchronize();
+    thrust::copy(trace[0].begin(), trace[0].end(), average_state.subtraction_trace1.begin());
     if (hasSecondField())
-        average_state.subtraction_trace2 = trace[1];
+        thrust::copy(trace[1].begin(), trace[1].end(), average_state.subtraction_trace2.begin());
 }
 
 void dsp::getSubtractionTrace(std::vector<stdvec_c>& trace)

@@ -5,7 +5,7 @@
 #ifndef CPPMEASUREMENT_DIGITIZER_H
 #define CPPMEASUREMENT_DIGITIZER_H
 
-#include <vector>
+#include <optional>
 #include <functional>
 #include <ostream>
 #ifndef NOMINMAX
@@ -17,6 +17,15 @@
 
 typedef std::function<void(int8_t *)> proc_t;
 
+enum class FifoStopReason { None, Completed, Timeout, Overrun, EndOfData, Error };
+
+struct FifoProgress
+{
+    int completed_batches = 0;
+    FifoStopReason reason = FifoStopReason::None;
+    bool processing_failed = false;
+};
+
 class Digitizer
 {
     drv_handle handle;
@@ -27,6 +36,7 @@ class Digitizer
     bool created_here = false;
 
     void loadProperties();
+    void checkDriverResult(uint32 result);
 
 public:
     /* Constructors */
@@ -87,7 +97,9 @@ public:
 
     void stopFifo();
 
-    void launchFifo(uint32 notifysize, int n, proc_t processor, bool computing);
+    void launchFifo(uint32 notifysize, int n, const proc_t &processor, FifoProgress &progress);
+
+    std::optional<int> sampleFifoFill();
 
     /* Control */
     void stopCard();

@@ -217,6 +217,7 @@ def _run_case(
     result_mode: str,
     channel_layout: str,
     tol: float,
+    cuda_graphs: bool,
 ) -> None:
     if averages % batch != 0:
         raise ValueError("averages must be divisible by batch")
@@ -259,6 +260,10 @@ def _run_case(
         measurer.set_firwin([1.0 + 0.0j] * segment)
         measurer.set_intermediate_frequency(0.0)
         measurer.set_test_input(_interleaved_int8_input(ch1, None if complex_fields == 1 else ch2))
+        if cuda_graphs:
+            assert not measurer.is_cuda_graph_replay_enabled()
+            measurer.set_cuda_graph_replay(True)
+            assert measurer.is_cuda_graph_replay_enabled()
         measurer.measure_test_batches(1)
         if measurer.get_batches_done() != 1:
             raise AssertionError("measure_test_batches did not update batches_done")
@@ -412,6 +417,32 @@ def _run_case(
                     "g1 residual after tiled subtraction is not ~0: "
                     f"max |g1| = {float(np.abs(g1_residual).max()):g}"
                 )
+        if cuda_graphs:
+            # Device-backed coefficients and reset preserve replay. Changing
+            # the filter and subtraction here would expose stale pointers.
+            measurer.reset()
+            measurer.set_firwin([0j] * segment)
+            measurer.set_intermediate_frequency(0.125)
+            assert measurer.is_cuda_graph_replay_enabled()
+            measurer.measure_test()
+            np.testing.assert_array_equal(measurer.get_average_field_array(), np.zeros_like(average_array))
+
+            # Scale and IQ calibration are by-value kernel arguments.
+            measurer.set_amplitude(64)
+            assert not measurer.is_cuda_graph_replay_enabled()
+            measurer.set_firwin([1 + 0j] * segment)
+            measurer.set_intermediate_frequency(0.0)
+            measurer.set_cuda_graph_replay(True)
+            measurer.set_calibration(0, 1.0, 0.0, 0.0, 1.0)
+            assert not measurer.is_cuda_graph_replay_enabled()
+            measurer.set_cuda_graph_replay(True)
+            measurer.reset_output()
+            measurer.measure_test()
+            updated = average_array * 0.5
+            updated[0] += 1j
+            np.testing.assert_allclose(measurer.get_average_field_array(), updated, atol=tol)
+            measurer.set_cuda_graph_replay(False)
+            assert not measurer.is_cuda_graph_replay_enabled()
     finally:
         measurer.free()
 
@@ -420,6 +451,56 @@ def _run_case(
         f"averages={averages}, second_oversampling={second_oversampling}, "
         f"result_mode={result_mode}, channel_layout={channel_layout}"
     )
+
+
+def _check_delays(module, graphs: bool) -> None:
+    rng = np.random.default_rng(42)
+    length, batch = 36, 19
+    raw = rng.integers(-4, 5, (9, length, 4), dtype=np.int8)
+    iq = raw.astype(np.float64)
+    fields = iq[:, :, ::2] + 1j * iq[:, :, 1::2]
+    for mode in ("average_g1", "all_correlators", "average_g1_g2", "g1_tau", "g1_g2_tau"):
+        for ovs in (1, 2, 4):
+            n = length // ovs
+            background = rng.normal(size=(2, n)).astype(np.complex64)
+            processed = fields.reshape(len(raw), n, ovs, 2).mean(axis=2) - background.T
+            m = module.AverageFieldMeasurer(batch * len(raw), batch, length, 1, ovs, mode, "two_complex")
+            try:
+                m.set_amplitude(128)
+                for field in range(2):
+                    m.set_calibration(field, 1., 0., 0., 0.)
+                m.set_firwin([1+0j] * length)
+                m.set_intermediate_frequency(0.)
+                m.set_subtraction_trace_array(background)
+                m.set_cuda_graph_replay(graphs)
+                if mode != "average_g1_g2":
+                    _assert_unavailable(m.get_g2_correlator_array, "G2 matrix")
+                if mode.endswith("_tau"):
+                    _assert_unavailable(m.get_g1_correlator_array, "G1 matrix")
+                if mode not in ("average_g1_g2", "g1_g2_tau"):
+                    _assert_unavailable(m.get_g2_tau_array, "G2 delays")
+                for count, trace in enumerate(raw, 1):
+                    m.set_test_input(trace.ravel().tolist())
+                    m.measure_test_batches(1)
+                    if count not in (1, len(raw)):
+                        continue
+                    a, b = processed[:count].transpose(2, 0, 1)
+                    p = a.conj() * b
+                    expected = {"g1_tau": [np.mean(b[:, :n-k].conj() * a[:, k:]) for k in range(n)]}
+                    if mode in ("average_g1_g2", "g1_g2_tau"):
+                        expected["g2_tau"] = [np.mean(p[:, :n-k] * p[:, k:]) for k in range(n)]
+                    if mode == "average_g1_g2":
+                        expected["g2_correlator"] = p.T @ p / count
+                    for name, reference in expected.items():
+                        result = getattr(m, "get_" + name + "_array")()
+                        _assert_complex64_array(result, np.shape(reference), name)
+                        np.testing.assert_allclose(result, reference, rtol=3e-5, atol=3e-4)
+                        np.testing.assert_array_equal(getattr(m, "get_" + name)(), result)
+                m.reset_output()
+                for name in expected:
+                    np.testing.assert_array_equal(getattr(m, "get_" + name + "_array")(), 0)
+            finally:
+                m.free()
 
 
 def main() -> None:
@@ -451,6 +532,7 @@ def main() -> None:
         help="Channel layouts to exercise.",
     )
     parser.add_argument("--tolerance", type=float, default=2e-3, help="Relative numerical tolerance")
+    parser.add_argument("--cuda-graphs", action="store_true", help="Exercise optional CUDA Graph replay")
     args = parser.parse_args()
 
     _add_dll_directories()
@@ -461,6 +543,7 @@ def main() -> None:
 
     _run_invalid_constructor_cases(module)
     _run_invalid_setter_cases(module)
+    _check_delays(module, args.cuda_graphs)
 
     for second_oversampling in args.second_oversampling:
         for channel_layout in args.channel_layout:
@@ -476,6 +559,7 @@ def main() -> None:
                     result_mode,
                     channel_layout,
                     args.tolerance,
+                    args.cuda_graphs,
                 )
 
 

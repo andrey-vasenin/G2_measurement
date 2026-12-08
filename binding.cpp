@@ -14,18 +14,38 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <pybind11/complex.h>
-#include <pybind11/iostream.h>
 #include "measurement.cuh"
 
 namespace py = pybind11;
-using output_and_gil_guard = py::call_guard<py::scoped_ostream_redirect,
-                                            py::scoped_estream_redirect,
-                                            py::gil_scoped_release>;
+using release_gil = py::call_guard<py::gil_scoped_release>;
 
 using namespace pybind11::literals;
 
 namespace
 {
+py::array_t<output_complex_t> lagArray(Measurement& m, bool second)
+{
+    py::array_t<output_complex_t> result(m.getResampledTraceLength());
+    auto* data = result.mutable_data();
+    {
+        py::gil_scoped_release release;
+        m.readLag(data, second);
+    }
+    return result;
+}
+
+py::array_t<output_complex_t> g2Array(Measurement& m)
+{
+    const int n = m.getG2ReadbackSide();
+    py::array_t<output_complex_t> result({n, n});
+    auto* data = result.mutable_data();
+    {
+        py::gil_scoped_release release;
+        m.readG2(data);
+    }
+    return result;
+}
+
 size_t shapeElementCount(const std::vector<py::ssize_t> &shape)
 {
     size_t count = 1;
@@ -72,53 +92,93 @@ stdvec_c stackEqualLengthRows(const std::vector<stdvec_c> &rows, const char *nam
 
 PYBIND11_MODULE(AverageField, m)
 {
+    py::enum_<FifoStopReason>(m, "FifoStopReason")
+        .value("NONE", FifoStopReason::None)
+        .value("COMPLETED", FifoStopReason::Completed)
+        .value("TIMEOUT", FifoStopReason::Timeout)
+        .value("OVERRUN", FifoStopReason::Overrun)
+        .value("END_OF_DATA", FifoStopReason::EndOfData)
+        .value("ERROR", FifoStopReason::Error);
+
     py::class_<Measurement>(m, "AverageFieldMeasurer", py::module_local())
-        .def(py::init<std::uintptr_t, uint64_t, uint64_t, int, std::string, std::string>(),
+        .def(py::init<std::uintptr_t, uint64_t, uint64_t, int, std::string, std::string, uint64_t>(),
              "digitizer_handle"_a, "averages"_a, "batch"_a, "second_oversampling"_a, "result_mode"_a = "average_g1",
-             "channel_layout"_a = "two_complex",
-             output_and_gil_guard())
+             "channel_layout"_a = "two_complex", "fifo_buffer_notifications"_a = 4,
+             release_gil())
         .def(py::init<uint64_t, uint64_t, long, int, int, std::string, std::string>(),
              "averages"_a, "batch"_a, "segment"_a, "digitizer_oversampling"_a, "second_oversampling"_a, "result_mode"_a = "average_g1",
              "channel_layout"_a = "two_complex",
-             output_and_gil_guard())
-        .def("set_calibration", &Measurement::setCalibration, output_and_gil_guard())
-        .def("set_firwin", py::overload_cast<float, float>(&Measurement::setFirwin), output_and_gil_guard(), "Set rectangular window")
-        .def("set_firwin", py::overload_cast<const stdvec_c>(&Measurement::setFirwin), output_and_gil_guard(), "Set custom window")
-        .def("measure", &Measurement::measure, output_and_gil_guard())
-        .def("start_fifo", &Measurement::startFifo, output_and_gil_guard())
-        .def("stop_fifo", &Measurement::stopFifo, output_and_gil_guard())
-        .def("is_fifo_active", &Measurement::isFifoActive, output_and_gil_guard())
-        .def("measure_batches", &Measurement::measureBatches, output_and_gil_guard())
-        .def("get_g1_correlator", &Measurement::getG1Correlator, output_and_gil_guard())
-        .def("get_g1_other_correlators", &Measurement::getG1OtherCorrelators, output_and_gil_guard())
-        .def("get_g1_correlator_array", [](Measurement &measurement)
+             release_gil())
+        .def("set_calibration", &Measurement::setCalibration, release_gil())
+        .def("set_firwin", py::overload_cast<float, float>(&Measurement::setFirwin), release_gil(), "Set rectangular window")
+        .def("set_firwin", py::overload_cast<const stdvec_c>(&Measurement::setFirwin), release_gil(), "Set custom window")
+        .def("measure", &Measurement::measure, release_gil())
+        .def("start_fifo", &Measurement::startFifo, release_gil())
+        .def("stop_fifo", &Measurement::stopFifo, release_gil())
+        .def("is_fifo_active", &Measurement::isFifoActive, release_gil())
+        .def("measure_batches", &Measurement::measureBatches, release_gil())
+        .def("get_acquisition_stats", [](const Measurement &measurement)
         {
-            int side = 0;
-            stdvec_c values;
+            AcquisitionStats stats;
             {
                 py::gil_scoped_release release;
-                side = measurement.getResampledTraceLength();
-                values = measurement.getG1CorrelatorFlat();
+                stats = measurement.getAcquisitionStats();
             }
-            return makeComplexArray(values, {side, side});
+            return py::dict(
+                "completed_batches"_a = stats.completed_batches,
+                "completed_segments"_a = stats.completed_segments,
+                "fifo_starts"_a = stats.fifo_starts,
+                "timeouts"_a = stats.timeouts,
+                "overruns"_a = stats.overruns,
+                "acquisition_seconds"_a = stats.acquisition_seconds,
+                "segments_per_second"_a = stats.acquisition_seconds > 0
+                    ? stats.completed_segments / stats.acquisition_seconds : 0.0,
+                "max_sampled_fifo_fill_permille"_a = stats.max_sampled_fifo_fill_permille,
+                "last_stop_reason"_a = stats.last_stop_reason,
+                "reset_required"_a = stats.reset_required);
+        }, "FIFO statistics since output reset. Fill is sampled after successful chunks. "
+           "Elapsed time covers acquisition calls and input copies. Getters synchronize GPU results.")
+        .def("get_g1_tau_array", [](Measurement& m) { return lagArray(m, false); },
+             "Mean conj(B[t])*A[t+k] over segments and valid origins, k >= 0.")
+        .def("get_g2_tau_array", [](Measurement& m) { return lagArray(m, true); },
+             "Mean P[t]*P[t+k], P=conj(A)*B, over segments and valid origins.")
+        .def("get_g2_correlator_array", &g2Array, "Mean P[t1]*P[t2], P=conj(A)*B.")
+        .def("get_g1_tau", [](Measurement& m) { return lagArray(m, false).attr("tolist")(); })
+        .def("get_g2_tau", [](Measurement& m) { return lagArray(m, true).attr("tolist")(); })
+        .def("get_g2_correlator", [](Measurement& m) { return g2Array(m).attr("tolist")(); })
+        .def("get_g1_correlator", &Measurement::getG1Correlator, release_gil())
+        .def("get_g1_other_correlators", &Measurement::getG1OtherCorrelators, release_gil())
+        .def("get_g1_correlator_array", [](Measurement &measurement)
+        {
+            int side;
+            {
+                py::gil_scoped_release release;
+                side = measurement.getG1ReadbackSide(false);
+            }
+            py::array_t<output_complex_t> result({side, side});
+            auto* values = result.mutable_data();
+            {
+                py::gil_scoped_release release;
+                measurement.readG1(values);
+            }
+            return result;
         })
         .def("get_g1_other_correlators_array", [](Measurement &measurement)
         {
-            int side = 0;
-            std::tuple<stdvec_c, stdvec_c, stdvec_c> correlators;
+            int side;
             {
                 py::gil_scoped_release release;
-                side = measurement.getResampledTraceLength();
-                correlators = measurement.getG1OtherCorrelatorsFlat();
+                side = measurement.getG1ReadbackSide(true);
             }
-            std::vector<stdvec_c> rows;
-            rows.reserve(3);
-            rows.push_back(std::move(std::get<0>(correlators)));
-            rows.push_back(std::move(std::get<1>(correlators)));
-            rows.push_back(std::move(std::get<2>(correlators)));
-            return makeComplexArray(stackEqualLengthRows(rows, "g1_other_correlators"), {3, side, side});
+            py::array_t<output_complex_t> result({3, side, side});
+            auto* values = result.mutable_data();
+            {
+                py::gil_scoped_release release;
+                measurement.readG1Other(values);
+            }
+            return result;
         })
-        .def("get_average_field", &Measurement::getAverageField, output_and_gil_guard())
+        .def("get_average_field", &Measurement::getAverageField, release_gil())
         .def("get_average_field_array", [](Measurement &measurement)
         {
             std::pair<stdvec_c, stdvec_c> average;
@@ -134,20 +194,22 @@ PYBIND11_MODULE(AverageField, m)
             const py::ssize_t length = static_cast<py::ssize_t>(rows.empty() ? 0 : rows.front().size());
             return makeComplexArray(stackEqualLengthRows(rows, "average_field"), {static_cast<py::ssize_t>(rows.size()), length});
         })
-        .def("get_s21", &Measurement::getS21, output_and_gil_guard())
+        .def("get_s21", &Measurement::getS21, release_gil())
         .def("get_s21_array", [](Measurement &measurement)
         {
             std::pair<output_complex_t, output_complex_t> s21;
+            int fields;
             {
                 py::gil_scoped_release release;
+                fields = measurement.getComplexFieldCount();
                 s21 = measurement.getS21();
             }
             stdvec_c values{s21.first};
-            if (measurement.getComplexFieldCount() == 2)
+            if (fields == 2)
                 values.push_back(s21.second);
             return makeComplexArray(values, {static_cast<py::ssize_t>(values.size())});
         })
-        .def("get_cross_power", &Measurement::getCrossPower, output_and_gil_guard())
+        .def("get_cross_power", &Measurement::getCrossPower, release_gil())
         .def("get_cross_power_array", [](Measurement &measurement)
         {
             stdvec_c cross_power;
@@ -157,7 +219,7 @@ PYBIND11_MODULE(AverageField, m)
             }
             return makeComplexArray(cross_power, {static_cast<py::ssize_t>(cross_power.size())});
         })
-        .def("get_cross_spectrum", &Measurement::getCrossSpectrum, output_and_gil_guard())
+        .def("get_cross_spectrum", &Measurement::getCrossSpectrum, release_gil())
         .def("get_cross_spectrum_array", [](Measurement &measurement)
         {
             stdvec_c cross_spectrum;
@@ -167,14 +229,18 @@ PYBIND11_MODULE(AverageField, m)
             }
             return makeComplexArray(cross_spectrum, {static_cast<py::ssize_t>(cross_spectrum.size())});
         })
-        .def("set_corr_downconvert_freqs", &Measurement::setCorrDowncovertCoeffs, output_and_gil_guard())
-        .def("reset", &Measurement::reset, output_and_gil_guard())
-        .def("reset_output", &Measurement::resetOutput, output_and_gil_guard())
-        .def("free", &Measurement::free, output_and_gil_guard())
-        .def("measure_test", &Measurement::measureTest, output_and_gil_guard())
-        .def("measure_test_batches", &Measurement::measureTestBatches, output_and_gil_guard())
-        .def("set_test_input", &Measurement::setTestInput, output_and_gil_guard())
-        .def("set_subtraction_trace", &Measurement::setSubtractionTrace, output_and_gil_guard())
+        .def("set_corr_downconvert_freqs", &Measurement::setCorrDowncovertCoeffs, release_gil())
+        .def("reset", &Measurement::reset, release_gil())
+        .def("reset_output", &Measurement::resetOutput, release_gil())
+        .def("free", &Measurement::free, release_gil())
+        .def("measure_test", &Measurement::measureTest, release_gil())
+        .def("measure_test_batches", &Measurement::measureTestBatches, release_gil())
+        .def("set_test_input", &Measurement::setTestInput, py::arg("input"),
+             py::arg("pinned") = false, release_gil())
+        .def("set_cuda_graph_replay", &Measurement::setCudaGraphReplay, py::arg("enabled"),
+             release_gil(), "Prepare or disable experimental CUDA Graph replay. Amplitude and calibration changes disable replay.")
+        .def("is_cuda_graph_replay_enabled", &Measurement::isCudaGraphReplayEnabled, release_gil())
+        .def("set_subtraction_trace", &Measurement::setSubtractionTrace, release_gil())
         .def("set_subtraction_trace_array", [](Measurement &measurement,
                                                py::array_t<output_complex_t, py::array::c_style | py::array::forcecast> traces)
         {
@@ -195,7 +261,7 @@ PYBIND11_MODULE(AverageField, m)
             measurement.setSubtractionTraceTiled(std::move(rows));
         }, "Set per-segment subtraction traces from a (complex_field_count, resampled_trace_length) "
            "complex64 array; tiled across the batch natively")
-        .def("get_subtraction_trace", &Measurement::getSubtractionTrace, output_and_gil_guard())
+        .def("get_subtraction_trace", &Measurement::getSubtractionTrace, release_gil())
         .def("get_subtraction_trace_array", [](Measurement &measurement)
         {
             std::vector<stdvec_c> traces;
@@ -206,7 +272,7 @@ PYBIND11_MODULE(AverageField, m)
             const py::ssize_t length = static_cast<py::ssize_t>(traces.empty() ? 0 : traces.front().size());
             return makeComplexArray(stackEqualLengthRows(traces, "subtraction_trace"), {static_cast<py::ssize_t>(traces.size()), length});
         })
-        .def("get_subtraction_data", &Measurement::getSubtractionData, output_and_gil_guard())
+        .def("get_subtraction_data", &Measurement::getSubtractionData, release_gil())
         .def("get_subtraction_data_array", [](Measurement &measurement)
         {
             std::vector<stdvec_c> traces;
@@ -217,21 +283,23 @@ PYBIND11_MODULE(AverageField, m)
             const py::ssize_t length = static_cast<py::ssize_t>(traces.empty() ? 0 : traces.front().size());
             return makeComplexArray(stackEqualLengthRows(traces, "subtraction_data"), {static_cast<py::ssize_t>(traces.size()), length});
         })
-        .def("set_amplitude", &Measurement::setAmplitude, output_and_gil_guard())
-        .def("set_intermediate_frequency", &Measurement::setIntermediateFrequency, output_and_gil_guard())
-        .def("set_averages_number", &Measurement::setAveragesNumber, output_and_gil_guard())
-        .def("get_total_length", &Measurement::getTotalLength, output_and_gil_guard())
-        .def("get_trace_length", &Measurement::getTraceLength, output_and_gil_guard())
-        .def("get_resampled_trace_length", &Measurement::getResampledTraceLength, output_and_gil_guard())
-        .def("get_result_mode", &Measurement::getResultMode, output_and_gil_guard())
-        .def("get_channel_layout", &Measurement::getChannelLayout, output_and_gil_guard())
-        .def("get_complex_field_count", &Measurement::getComplexFieldCount, output_and_gil_guard())
-        .def("get_physical_channel_count", &Measurement::getPhysicalChannelCount, output_and_gil_guard())
-        .def("get_batches_total", &Measurement::getBatchesTotal, output_and_gil_guard())
-        .def("get_batches_done", &Measurement::getBatchesDone, output_and_gil_guard())
-        .def("get_batches_remaining", &Measurement::getBatchesRemaining, output_and_gil_guard())
-        .def("get_averages_total", &Measurement::getAveragesTotal, output_and_gil_guard())
-        .def("get_averages_done", &Measurement::getAveragesDone, output_and_gil_guard())
-        .def("get_out_size", &Measurement::getOutSize, output_and_gil_guard())
-        .def("get_notify_size", &Measurement::getNotifySize, output_and_gil_guard());
+        .def("set_amplitude", &Measurement::setAmplitude, release_gil())
+        .def("set_intermediate_frequency", &Measurement::setIntermediateFrequency, release_gil())
+        .def("set_averages_number", &Measurement::setAveragesNumber, release_gil())
+        .def("get_total_length", &Measurement::getTotalLength, release_gil())
+        .def("get_trace_length", &Measurement::getTraceLength, release_gil())
+        .def("get_resampled_trace_length", &Measurement::getResampledTraceLength, release_gil())
+        .def("get_result_mode", &Measurement::getResultMode, release_gil())
+        .def("get_channel_layout", &Measurement::getChannelLayout, release_gil())
+        .def("get_complex_field_count", &Measurement::getComplexFieldCount, release_gil())
+        .def("get_physical_channel_count", &Measurement::getPhysicalChannelCount, release_gil())
+        .def("get_batches_total", &Measurement::getBatchesTotal, release_gil())
+        .def("get_batches_done", &Measurement::getBatchesDone, release_gil())
+        .def("get_batches_remaining", &Measurement::getBatchesRemaining, release_gil())
+        .def("get_averages_total", &Measurement::getAveragesTotal, release_gil())
+        .def("get_averages_done", &Measurement::getAveragesDone, release_gil())
+        .def("get_out_size", &Measurement::getOutSize, release_gil())
+        .def("get_notify_size", &Measurement::getNotifySize, release_gil())
+        .def("get_fifo_buffer_bytes", &Measurement::getFifoBufferBytes, release_gil(),
+             "Return the digitizer's page-locked FIFO capacity in bytes.");
 }

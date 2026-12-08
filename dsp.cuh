@@ -5,7 +5,6 @@
 #ifndef CPPMEASUREMENT_DSP_CUH
 #define CPPMEASUREMENT_DSP_CUH
 
-#include <nppdefs.h>
 #include <cuComplex.h>
 #include <vector>
 #include <complex>
@@ -18,7 +17,7 @@
 #include <thrust/mr/allocator.h>
 #include <thrust/system/cuda/memory_resource.h>
 
-const int num_streams = 4;
+constexpr int num_streams = AVERAGEFIELD_CUDA_STREAMS;
 const int cal_mat_size = 16;
 const int cal_mat_side = 4;
 const int num_channels = 2; // maximum number of complex fields
@@ -38,6 +37,7 @@ enum class ResultMode
 {
     AverageOnly,
     AverageG1,
+    G1G2, G1Tau, G1G2Tau,
     AllCorrelators
 };
 
@@ -49,6 +49,9 @@ inline const char *resultModeName(ResultMode mode)
         return "average";
     case ResultMode::AverageG1:
         return "average_g1";
+    case ResultMode::G1G2: return "average_g1_g2";
+    case ResultMode::G1Tau: return "g1_tau";
+    case ResultMode::G1G2Tau: return "g1_g2_tau";
     case ResultMode::AllCorrelators:
         return "all_correlators";
     default:
@@ -91,18 +94,6 @@ inline T *get(thrust::device_vector<T> vec)
     return thrust::raw_pointer_cast(vec.data());
 }
 
-template <typename T>
-inline Npp32fc *to_Npp32fc_p(T *v)
-{
-    return reinterpret_cast<Npp32fc *>(v);
-}
-
-template <typename T>
-inline Npp32f *to_Npp32f_p(T *v)
-{
-    return reinterpret_cast<Npp32f *>(v);
-}
-
 struct AverageState
 {
     gpubuf gpu_data_buf[num_streams];
@@ -123,17 +114,14 @@ struct AverageState
 
 struct G1State
 {
-    gpuvec_c data2_resampled_conj[num_streams];
     gpuvec_c g1[num_streams];
+    gpuvec_c readback;
     cublasHandle_t cublas_handles[num_streams];
 };
 
 struct AllCorrelatorState
 {
-    gpuvec_c data1_resampled_conj[num_streams];
     gpuvec_c g1_annihilation[num_streams];
-    gpuvec_c g1_creation[num_streams];
-    gpuvec_c g1_reordered[num_streams];
     gpuvec_c cross_power[num_streams];
     gpuvec_c cross_spectrum[num_streams];
     gpuvec_c tmp_cross;
@@ -148,6 +136,17 @@ class dsp
     AverageState average_state;
     G1State g1_state;
     AllCorrelatorState all_state;
+    gpuvec_c power[num_streams], g2[num_streams];
+    gpuvec_c paddedA[num_streams], paddedB[num_streams];
+    thrust::device_vector<thrust::complex<double>> spectrum1[num_streams], spectrum2[num_streams];
+    cufftHandle forwardLag[num_streams]{}, inverseLag{};
+    size_t lagTiles() const
+    {
+        const size_t tiles = (batch_size + 15) / 16;
+        return tiles < 1024 ? tiles : 1024;
+    }
+    bool lagOnly() const { return result_mode == ResultMode::G1Tau || result_mode == ResultMode::G1G2Tau; }
+    void accumulateLags(const gpuvec_c& a, const gpuvec_c& b, int stream);
 
     /* Filtering windows */
     gpuvec_c firwin;
@@ -176,18 +175,19 @@ private:
 
     const cuComplex alpha = make_cuComplex(1, 0);
     const cuComplex beta = make_cuComplex(1, 0);
-    cublasOperation_t op_n = CUBLAS_OP_N;
-    cublasOperation_t op_t = CUBLAS_OP_T;
 
     /* Streams' arrays */
     cudaStream_t streams[num_streams];
     cudaEvent_t input_copy_done[num_streams];
+    cudaGraphExec_t processing_graphs[num_streams]{};
+
+    void captureProcessingGraph(int stream_num);
+    void destroyProcessingGraphs() noexcept;
 
     /* cuFFT required variables */
     cufftHandle plans[num_streams];
 
     /* NVIDIA Performance Primitives required variables */
-    NppStreamContext streamContexts[num_streams];
 
     /* Down-conversion calibration variables */
     float a_qi[num_channels], a_qq[num_channels], c_i[num_channels], c_q[num_channels];
@@ -223,13 +223,14 @@ public:
     }
 
     void setFirwin(float cutoff_l, float cutoff_r, int dig_oversampling = 1);
-    void setFirwin(hostvec_c window);
-
-    void makeFilterWindow(float cutoff_l, float cutoff_r, gpuvec_c &window, size_t trace_len, size_t total_len, int oversampling = 1);
+    void setFirwin(const stdvec_c& window);
 
     void resetOutput();
 
     int compute(const hostbuf buffer_ptr);
+
+    void setCudaGraphReplay(bool enabled);
+    bool isCudaGraphReplayEnabled() const { return processing_graphs[0] != nullptr; }
 
     void waitInputCopy(int stream_num);
 
@@ -240,6 +241,12 @@ public:
     hostvec_c getG1Result();
 
     std::tuple<hostvec_c, hostvec_c, hostvec_c> getG1OtherResults();
+    int getG1ReadbackSide(bool other) const;
+    void requireG2Matrix() const;
+    void readG2(std::complex<float>* output, float iterations);
+    void readLag(std::complex<float>* output, float iterations, bool second);
+    void readG1(std::complex<float>* output, float iterations);
+    void readG1Other(std::complex<float>* output, float iterations);
 
     std::pair<stdvec_c, stdvec_c> getAverageField();
 
@@ -280,12 +287,15 @@ protected:
 
     void requireAllCorrelators(const char *getter_name) const;
 
-    template <typename T>
-    thrust::host_vector<T> getCumulativeTrace(const thrust::device_vector<T> *traces, const T divisor);
+    hostvec_c getCumulativeTrace(const gpuvec_c *traces);
+    void copyCorrelator(const gpuvec_c* traces, void* output, float iterations,
+                        size_t transpose_side = 0, bool conjugate = false);
 
     void handleError(cudaError_t error);
 
     void switchStream() { semaphore = (semaphore < (num_streams - 1)) ? semaphore + 1 : 0; };
+
+    void enqueueProcessing(int stream_num);
 
     void copyDataFromBuffer(const hostbuf buffer_ptr, 
                                         gpubuf &dst, int stream_num);
@@ -297,21 +307,15 @@ protected:
 
     void splitAndConvertDataToMillivolts(gpuvec_c &data, const gpubuf_one &gpu_buf, const cudaStream_t &stream);
 
-    void downconvert(gpuvec_c &data, int stream_num);
-
-    void applyDownConversionCalibration(gpuvec_c &data, cudaStream_t &stream, int channel_num);
-
-    void addDataToOutput(const gpuvec_c &data, gpuvec_c &output, int stream_num);
-
-    void subtractDataFromOutput(const gpuvec_c &data, gpuvec_c &output, int stream_num);
-
-    void applyFilter(gpuvec_c &data, const gpuvec_c &window, int stream_num, size_t length, cufftHandle &plan);
+    void applyFilter(gpuvec_c& data, int stream_num);
 
     void calculateFFT(gpuvec_c &data, int stream_num, int direction, cufftHandle &plan);
 
-    void resample(const gpuvec_c &traces, gpuvec_c &resampled_traces, const cudaStream_t &stream);
+    void accumulateFiltered(const gpuvec_c& filtered, gpuvec_c& processed, const gpuvec_c& subtraction,
+                            gpuvec_c& accumulated, int stream_num);
 
-    void calculateG1gemm(gpuvec_c& data1, gpuvec_c& data2, gpuvec_c& output, cublasHandle_t &handle, cublasOperation_t &op_1, cublasOperation_t &op_2);
+    void accumulateMatrix(const gpuvec_c& data1, const gpuvec_c& data2, gpuvec_c& output,
+                         cublasHandle_t handle, cublasOperation_t right_op);
 
     void calculateG2gemm(gpuvec_c &data_1, gpuvec_c &data_2, gpuvec_c &cross_power, gpuvec_c &output, const cudaStream_t &stream, cublasHandle_t &handle);
 };

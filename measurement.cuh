@@ -6,6 +6,7 @@
 
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <cstdint>
 #include <tuple>
@@ -19,10 +20,23 @@ using output_complex_t = std::complex<float>;
 using trace_t = std::vector<output_complex_t>;
 using corr_t = std::vector<trace_t>;
 
+struct AcquisitionStats
+{
+    uint64_t completed_batches = 0;
+    uint64_t completed_segments = 0;
+    uint64_t fifo_starts = 0;
+    uint64_t timeouts = 0;
+    uint64_t overruns = 0;
+    double acquisition_seconds = 0.0;
+    std::optional<int> max_sampled_fifo_fill_permille;
+    FifoStopReason last_stop_reason = FifoStopReason::None;
+    bool reset_required = false;
+};
 
 class Measurement
 {
 private:
+    mutable std::recursive_mutex state_mutex;
     std::unique_ptr<Digitizer> dig;
     std::unique_ptr<dsp> processor;
     size_t segment_size = 0;
@@ -36,10 +50,13 @@ private:
     int complex_fields = 2;
     int physical_channels = 4;
     bool fifo_active = false;
+    bool output_invalid = false;
+    AcquisitionStats acquisition_stats;
 
     int second_ovs = 1;
 
     thrust::host_vector<int8_t> test_input;
+    bool test_input_is_pinned = false;
 
     proc_t func;
 
@@ -48,16 +65,16 @@ private:
     Digitizer &requireDigitizer();
     Measurement(std::unique_ptr<Digitizer> dig_, uint64_t averages, uint64_t batch,
                 int second_oversampling, const std::string &result_mode,
-                const std::string &channel_layout);
+                const std::string &channel_layout, uint64_t fifo_buffer_notifications);
 
 public:
     Measurement(std::uintptr_t dig_handle, uint64_t averages, uint64_t batch,
                 int second_oversampling, const std::string &result_mode = "average_g1",
-                const std::string &channel_layout = "two_complex");
+                const std::string &channel_layout = "two_complex", uint64_t fifo_buffer_notifications = 4);
 
     Measurement(Digitizer *dig_, uint64_t averages, uint64_t batch,
                 int second_oversampling, const std::string &result_mode = "average_g1",
-                const std::string &channel_layout = "two_complex");
+                const std::string &channel_layout = "two_complex", uint64_t fifo_buffer_notifications = 4);
 
     Measurement(uint64_t averages, uint64_t batch, long segment, int dig_oversampling,
                 int second_oversampling, const std::string &result_mode = "average_g1",
@@ -92,15 +109,23 @@ public:
 
     void stopFifo();
 
-    bool isFifoActive() const { requireProcessor(); return fifo_active; }
+    bool isFifoActive() const
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor(); return fifo_active;
+    }
 
     void measureBatches(uint64_t batches);
+
+    AcquisitionStats getAcquisitionStats() const;
 
     void measureTest();
 
     void measureTestBatches(uint64_t batches);
 
-    void setTestInput(const std::vector<int8_t> &input);
+    void setTestInput(const std::vector<int8_t> &input, bool pinned = false);
+    void setCudaGraphReplay(bool enabled);
+    bool isCudaGraphReplayEnabled() const;
 
     corr_t getG1Correlator();
 
@@ -109,6 +134,29 @@ public:
     stdvec_c getG1CorrelatorFlat();
 
     std::tuple<stdvec_c, stdvec_c, stdvec_c> getG1OtherCorrelatorsFlat();
+    int getG2ReadbackSide()
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor().requireG2Matrix();
+        return requireProcessor().getResampledTraceLength();
+    }
+    void readG2(output_complex_t* output)
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor().readG2(output, getIterationsDivisor());
+    }
+    void readLag(output_complex_t* output, bool second)
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor().readLag(output, getIterationsDivisor(), second);
+    }
+    void readG1(output_complex_t* output);
+    void readG1Other(output_complex_t* output);
+    int getG1ReadbackSide(bool other) const
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getG1ReadbackSide(other);
+    }
 
     std::pair<stdvec_c, stdvec_c> getAverageField();
 
@@ -126,36 +174,90 @@ public:
 
     std::vector<stdvec_c> getSubtractionTrace();
 
-    int getTotalLength() { return requireProcessor().getTotalLength(); }
+    int getTotalLength()
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getTotalLength();
+    }
 
-    int getTraceLength() { return requireProcessor().getTraceLength(); }
+    int getTraceLength()
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getTraceLength();
+    }
 
-    int getResampledTraceLength() { return requireProcessor().getResampledTraceLength(); }
+    int getResampledTraceLength()
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getResampledTraceLength();
+    }
 
-    int getOutSize() { return requireProcessor().getOutSize(); }
+    int getOutSize()
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getOutSize();
+    }
 
-    size_t getNotifySize() { requireProcessor(); return notify_size; }
+    size_t getNotifySize()
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor(); return notify_size;
+    }
 
-    std::string getResultMode() const { return requireProcessor().getResultModeName(); }
+    size_t getFifoBufferBytes();
 
-    std::string getChannelLayout() const { return requireProcessor().getChannelLayoutName(); }
+    std::string getResultMode() const
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getResultModeName();
+    }
 
-    int getComplexFieldCount() const { return requireProcessor().getComplexFieldCount(); }
+    std::string getChannelLayout() const
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getChannelLayoutName();
+    }
 
-    int getPhysicalChannelCount() const { return requireProcessor().getPhysicalChannelCount(); }
+    int getComplexFieldCount() const
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getComplexFieldCount();
+    }
 
-    uint64_t getBatchesTotal() const { requireProcessor(); return iters_num; }
+    int getPhysicalChannelCount() const
+    {
+        const std::lock_guard lock(state_mutex);
+        return requireProcessor().getPhysicalChannelCount();
+    }
 
-    uint64_t getBatchesDone() const { requireProcessor(); return iters_done; }
+    uint64_t getBatchesTotal() const
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor(); return iters_num;
+    }
+
+    uint64_t getBatchesDone() const
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor(); return iters_done;
+    }
 
     uint64_t getBatchesRemaining() const;
 
-    uint64_t getAveragesTotal() const { requireProcessor(); return segments_count; }
+    uint64_t getAveragesTotal() const
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor(); return segments_count;
+    }
 
-    uint64_t getAveragesDone() const { requireProcessor(); return iters_done * batch_size; }
+    uint64_t getAveragesDone() const
+    {
+        const std::lock_guard lock(state_mutex);
+        requireProcessor(); return iters_done * batch_size;
+    }
 
 protected:
-    void initializeBuffer();
+    void initializeBuffer(size_t buffer_bytes);
 
     void validateRequestedBatches(uint64_t batches) const;
 

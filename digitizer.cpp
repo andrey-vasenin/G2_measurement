@@ -189,91 +189,103 @@ size_t Digitizer::getMemsize()
 
 void Digitizer::prepareFifo(uint32 notifysize)
 {
-    // Define the host buffer for the digitizer
-    spcm_dwDefTransfer_i64(handle, SPCM_BUF_DATA, SPCM_DIR_CARDTOPC, notifysize,
-                           &buffer[0], 0, buffersize);
-    this->handleError();
-
-    spcm_dwSetParam_i32(handle, SPC_M2CMD, M2CMD_CARD_START | M2CMD_CARD_ENABLETRIGGER | M2CMD_DATA_STARTDMA);
-    this->handleError();
-}
-
-// starts the fifo measurement
-void Digitizer::launchFifo(uint32 notifysize, int n, proc_t processor, bool computing)
-{
-    /*
-     * int32 notifysize: size in bytes of one batch
-     * int n: number of iterations, what basically means the total number of segments to measure
-     *        divided by the number of segments per batch
-     * proc_t processor: a function to be called after processing each batch
-     */
-    // Define the host buffer for the digitizer
-    // spcm_dwDefTransfer_i64(handle, SPCM_BUF_DATA, SPCM_DIR_CARDTOPC, (uint32)notifysize,
-    //    &buffer[0], 0, buffersize);
-    // this->handleError();
-
-    // spcm_dwSetParam_i32(handle, SPC_M2CMD, M2CMD_CARD_START | M2CMD_CARD_ENABLETRIGGER | M2CMD_DATA_STARTDMA);
-    // this->handleError();
-    int32 shift = 0;
-    int32 availBytes = 0;
-    int i = 0;
-
-    while (i < n)
+    checkDriverResult(spcm_dwDefTransfer_i64(handle, SPCM_BUF_DATA, SPCM_DIR_CARDTOPC,
+                                            notifysize, buffer, 0, buffersize));
+    try
     {
-        auto err = spcm_dwSetParam_i32(handle, SPC_M2CMD, M2CMD_DATA_WAITDMA);
-        /* Since the transfer speed is slower than the acquisition speed, an error ERR_FIFOHWOVERRUN (hardware buffer overrun)
-        may occur. The following exception handling restarts the measurement. */
+        checkDriverResult(spcm_dwSetParam_i32(handle, SPC_M2CMD,
+                          M2CMD_CARD_START | M2CMD_CARD_ENABLETRIGGER | M2CMD_DATA_STARTDMA));
+    }
+    catch (...)
+    {
         try
         {
-            this->handleError();
+            stopFifo();
         }
-        catch (const std::exception exc)
+        catch (...)
         {
-            switch (err)
+        }
+        throw;
+    }
+}
+
+void Digitizer::launchFifo(uint32 notifysize, int n, const proc_t &processor, FifoProgress &progress)
+{
+    // WAITDMA can succeed while the card status already reports an overrun.
+    const auto checkStatus = [&]
+    {
+        int32 status = 0;
+        checkDriverResult(spcm_dwGetParam_i32(handle, SPC_M2STATUS, &status));
+        if (status & M2STAT_DATA_OVERRUN)
+        {
+            progress.reason = FifoStopReason::Overrun;
+            throw std::runtime_error("Spectrum FIFO overrun reported in card status");
+        }
+        if (status & M2STAT_DATA_ERROR)
+            throw std::runtime_error("Spectrum DMA error reported in card status");
+        return status;
+    };
+    checkStatus();
+    while (progress.completed_batches < n)
+    {
+        const auto status = spcm_dwSetParam_i32(handle, SPC_M2CMD, M2CMD_DATA_WAITDMA);
+        if (status == ERR_TIMEOUT)
+            progress.reason = FifoStopReason::Timeout;
+        else if (status == ERR_FIFOHWOVERRUN)
+            progress.reason = FifoStopReason::Overrun;
+        else if (status == ERR_FIFOFINISHED)
+            progress.reason = FifoStopReason::EndOfData;
+        checkDriverResult(status);
+
+        int64 avail_bytes = 0;
+        checkDriverResult(spcm_dwGetParam_i64(handle, SPC_DATA_AVAIL_USER_LEN, &avail_bytes));
+        if (avail_bytes < notifysize)
+        {
+            if (checkStatus() & M2STAT_DATA_END)
             {
-            case ERR_FIFOHWOVERRUN:
-                std::cerr << exc.what() << std::endl;
-                spcm_dwSetParam_i32(handle, SPC_M2CMD, M2CMD_CARD_STOP);
-                prepareFifo(notifysize);
-                continue;
-            case ERR_TIMEOUT:
-                std::cerr << exc.what() << std::endl;
-                i = n;
-                break;
-            default:
-                throw exc;
+                progress.reason = FifoStopReason::EndOfData;
+                throw std::runtime_error("Spectrum FIFO ended before the requested batches completed");
             }
-        }
-        spcm_dwGetParam_i32(handle, SPC_DATA_AVAIL_USER_POS, &shift);
-        this->handleError();
-        spcm_dwGetParam_i32(handle, SPC_DATA_AVAIL_USER_LEN, &availBytes);
-        this->handleError();
-        if (availBytes < notifysize)
-        {
-// #ifdef _DEBUG
-            std::cerr << "error: " << availBytes << " bytes available out of " << notifysize  << " at i = " << i << std::endl;
-// #endif // _DEBUG
             continue;
         }
-        if (computing) 
-        {
-            auto buff_ptr = &buffer[shift];
-            processor(buff_ptr);
-        }
-        spcm_dwSetParam_i32(handle, SPC_DATA_AVAIL_CARD_LEN, notifysize);
-        this->handleError();
-        i++;
+
+        int64 shift = 0;
+        checkDriverResult(spcm_dwGetParam_i64(handle, SPC_DATA_AVAIL_USER_POS, &shift));
+        if (shift < 0 || static_cast<uint64_t>(shift) > buffersize - notifysize)
+            throw std::runtime_error("Invalid FIFO DMA buffer position");
+        progress.processing_failed = true;
+        processor(buffer + shift);
+        progress.processing_failed = false;
+        // The batch belongs to the accumulators even if releasing the DMA region fails.
+        ++progress.completed_batches;
+        checkDriverResult(spcm_dwSetParam_i64(handle, SPC_DATA_AVAIL_CARD_LEN, notifysize));
     }
-    // spcm_dwInvalidateBuf(handle, SPCM_BUF_DATA);
-    // this->handleError();
-    // this->stopCard();
+    checkStatus();
+    progress.reason = FifoStopReason::Completed;
+}
+
+std::optional<int> Digitizer::sampleFifoFill()
+{
+    int32 fill = 0;
+    if (spcm_dwGetParam_i32(handle, SPC_FILLSIZEPROMILLE, &fill) == ERR_OK)
+        return fill;
+    spcm_dwGetErrorInfo_i32(handle, nullptr, nullptr, errortext);
+    return std::nullopt;
 }
 
 void Digitizer::stopFifo()
 {
-    spcm_dwInvalidateBuf(handle, SPCM_BUF_DATA);
-    this->handleError();
-    this->stopCard();
+    checkDriverResult(spcm_dwSetParam_i32(handle, SPC_M2CMD, M2CMD_CARD_STOP | M2CMD_DATA_STOPDMA));
+    checkDriverResult(spcm_dwInvalidateBuf(handle, SPCM_BUF_DATA));
+}
+
+void Digitizer::checkDriverResult(uint32 result)
+{
+    if (result == ERR_OK)
+        return;
+    errortext[0] = '\0';
+    spcm_dwGetErrorInfo_i32(handle, nullptr, nullptr, errortext);
+    throw std::runtime_error("Spectrum error " + std::to_string(result) + ": " + errortext);
 }
 
 void Digitizer::handleError()

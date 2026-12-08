@@ -3,12 +3,6 @@
 
 #include "dsp.cuh"
 
-struct complex_conjugate {
-    __device__ inline tcf operator()(const tcf& x) const {
-        return thrust::conj(x);
-    }
-};
-
 struct calibration_functor
 {
     const float a_qi, a_qq;
@@ -20,12 +14,9 @@ struct calibration_functor
     {
     }
 
-    __device__ inline void operator()(tcf &x)
+    __device__ inline tcf operator()(float xr, float xi) const
     {
-        float xr = x.real();
-        float xi = x.imag();
-        x.real(xr + c_i);
-        x.imag(a_qi * xr + a_qq * xi + c_q);
+        return {xr + c_i, a_qi * xr + a_qq * xi + c_q};
     }
 };
 
@@ -33,28 +24,29 @@ struct calibration_functor
 struct millivolts_functor
 {
     const float scale;
+    calibration_functor left, right;
 
-    millivolts_functor(float s) : scale(s) {}
+    millivolts_functor(float s, calibration_functor left, calibration_functor right)
+        : scale(s), left(left), right(right) {}
 
     __device__ inline void operator()(const char4 &b, tcf &d1, tcf &d2)
     {
-        d1.real(static_cast<float>(b.x) * scale);
-        d1.imag(static_cast<float>(b.y) * scale);
-        d2.real(static_cast<float>(b.z) * scale);
-        d2.imag(static_cast<float>(b.w) * scale);
+        d1 = left(__fmul_rn(static_cast<float>(b.x), scale), __fmul_rn(static_cast<float>(b.y), scale));
+        d2 = right(__fmul_rn(static_cast<float>(b.z), scale), __fmul_rn(static_cast<float>(b.w), scale));
     }
 };
 
 struct millivolts_one_functor
 {
     const float scale;
+    calibration_functor calibration;
 
-    millivolts_one_functor(float s) : scale(s) {}
+    millivolts_one_functor(float s, calibration_functor calibration)
+        : scale(s), calibration(calibration) {}
 
     __device__ inline void operator()(const char2 &b, tcf &d)
     {
-        d.real(static_cast<float>(b.x) * scale);
-        d.imag(static_cast<float>(b.y) * scale);
+        d = calibration(__fmul_rn(static_cast<float>(b.x), scale), __fmul_rn(static_cast<float>(b.y), scale));
     }
 };
 
@@ -116,22 +108,6 @@ struct taper_functor
         operator()(const tcf &data, const float &taper)
     {
         return data * taper;
-    }
-};
-
-struct downsample2_functor
-{
-    __device__ inline tcf operator()(const tcf &s1, const tcf &s2)
-    {
-        return (s1 + s2) / 2.f;
-    }
-};
-
-struct downsample4_functor
-{
-    __device__ inline tcf operator()(const tcf &s1, const tcf &s2, const tcf &s3, const tcf &s4)
-    {
-        return (s1 + s2 + s3 + s4) / 4.f;
     }
 };
 
