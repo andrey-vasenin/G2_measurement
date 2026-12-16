@@ -164,6 +164,23 @@ public:
 
     stdvec_c getCrossPower();
 
+    void configureWelch(WelchKind kind, int width, int overlap, bool detrend, int start, int stop)
+    {
+        const std::lock_guard lock(state_mutex);
+        if (iters_done || output_invalid || fifo_active)
+            throw std::runtime_error("Configure Welch before acquisition or after stopping and resetting outputs");
+        requireProcessor().configureWelch(kind, width, overlap, detrend, start, stop);
+    }
+
+    std::pair<double, std::vector<std::complex<double>>> readWelch(WelchKind kind)
+    {
+        const std::lock_guard lock(state_mutex);
+        if (output_invalid)
+            throw std::runtime_error("Reset measurement outputs after a failed batch");
+        const double fs = sampling_rate / second_ovs;
+        return {fs, requireProcessor().readWelch(kind, double(iters_done) * batch_size, fs)};
+    }
+
     stdvec_c getCrossSpectrum();
 
     std::vector<stdvec_c> getSubtractionData();

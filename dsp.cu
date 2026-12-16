@@ -94,7 +94,23 @@ void validateSamplerate(double samplerate)
 }
 }
 
-// DSP constructor
+struct dsp::WelchState
+{
+    WelchKind kind;
+    size_t start, width, hop, windows;
+    bool detrend;
+    double energy = 0;
+    gpuvec window;
+    gpuvec_c frames[num_streams], second[num_streams];
+    thrust::device_vector<thrust::complex<double>> sums[num_streams];
+    cufftHandle plans[num_streams]{};
+    ~WelchState()
+    {
+        for (auto plan : plans)
+            if (plan) cufftDestroy(plan);
+    }
+};
+
 dsp::dsp(size_t len, uint64_t n,
     double samplerate, int second_oversampling, ResultMode mode, ChannelLayout layout) :
     trace_length{ requirePositiveSize(len, "trace_length") },
@@ -223,6 +239,7 @@ dsp::~dsp()
     for (const auto stream : streams)
         cudaStreamSynchronize(stream);
     destroyProcessingGraphs();
+    welch.reset();
     deleteBuffer();
     if (inverseLag) cufftDestroy(inverseLag);
 
@@ -386,6 +403,8 @@ void dsp::resetOutput()
         thrust::fill(average_state.subtraction_data1[i].begin(), average_state.subtraction_data1[i].end(), tcf(0));
         if (hasSecondField())
             thrust::fill(average_state.subtraction_data2[i].begin(), average_state.subtraction_data2[i].end(), tcf(0));
+        if (welch)
+            thrust::fill(welch->sums[i].begin(), welch->sums[i].end(), thrust::complex<double>(0));
         thrust::fill(g2[i].begin(), g2[i].end(), tcf(0.f));
         for (auto* values : {&spectrum1[i], &spectrum2[i]})
             thrust::fill(values->begin(), values->end(), thrust::complex<double>(0));
@@ -500,6 +519,8 @@ void dsp::enqueueProcessing(int stream_num)
                            average_state.subtraction_data2[stream_num], stream_num);
     }
 
+    if (welch)
+        accumulateWelch(processed1, processed2, stream_num);
     if (hasG1())
         accumulateMatrix(processed1, processed2, g1_state.g1[stream_num],
                        g1_state.cublas_handles[stream_num], CUBLAS_OP_C);
@@ -633,6 +654,143 @@ void dsp::applyFilter(gpuvec_c& data, int stream_num)
     // Step 3. Take inverse FFT of each segment
     check_cufft_error(cufftExecC2C(plan, cufft_data, cufft_data, CUFFT_INVERSE),
                       "Error executing inverse FFT");
+}
+
+void dsp::configureWelch(WelchKind kind, int width, int overlap, bool detrend, int start, int stop)
+{
+    if (!hasSecondField())
+        throw std::invalid_argument("Welch requires two_complex");
+    if (start < 0 || stop <= start || size_t(stop) > resampled_trace_length)
+        throw std::invalid_argument("Require 0 <= start < stop <= processed trace length");
+    if (width < 1 || width > stop - start || overlap < 0 || overlap >= width)
+        throw std::invalid_argument("Require 0 <= noverlap < nperseg <= stop - start");
+    if (isCudaGraphReplayEnabled())
+        throw std::runtime_error("Disable CUDA Graph replay before configuring Welch");
+    synchronize();
+    auto next = std::make_unique<WelchState>();
+    next->kind = kind;
+    next->start = start;
+    next->width = width;
+    next->hop = width - overlap;
+    next->windows = 1 + (stop - start - width) / next->hop;
+    next->detrend = detrend;
+    std::vector<float> window(width);
+    for (int i = 0; i < width; ++i)
+    {
+        const double sine = std::sin(std::acos(-1.0) * i / width);
+        window[i] = width == 1 ? 1.f : float(sine * sine);
+        next->energy += double(window[i]) * window[i];
+    }
+    next->window.assign(window.begin(), window.end());
+    for (int s = 0; s < num_streams; ++s)
+    {
+        next->frames[s].resize(batch_size * width);
+        if (kind == WelchKind::Fields) next->second[s].resize(batch_size * width);
+        next->sums[s].resize(width, thrust::complex<double>(0));
+        check_cufft_error(cufftPlan1d(&next->plans[s], width, CUFFT_C2C, int(batch_size)), "Creating Welch FFT");
+        check_cufft_error(cufftSetStream(next->plans[s], streams[s]), "Setting Welch stream");
+    }
+    welch = std::move(next);
+}
+
+namespace
+{
+// One block per trigger. Reuse the same FFT workspace for successive windows.
+constexpr int welchThreads = 128;
+__global__ void prepareWelch(const tcf* a, const tcf* b, tcf* frame, const float* window,
+                             size_t length, size_t width, bool detrend)
+{
+    const size_t base = size_t(blockIdx.x) * length;
+    frame += size_t(blockIdx.x) * width;
+    const unsigned t = threadIdx.x;
+    __shared__ double2 partial[welchThreads];
+    double2 sum = make_double2(0, 0);
+    for (size_t j = t; j < width; j += welchThreads)
+    {
+        const tcf p = b ? thrust::conj(a[base+j]) * b[base+j] : a[base+j];
+        if (!detrend)
+            frame[j] = p * window[j];
+        else
+        {
+            frame[j] = p;
+            sum.x += p.real();
+            sum.y += p.imag();
+        }
+    }
+    if (!detrend) return;
+    partial[t] = sum;
+    __syncthreads();
+    for (unsigned stride = welchThreads/2; stride; stride /= 2)
+    {
+        if (t < stride)
+        {
+            partial[t].x += partial[t+stride].x;
+            partial[t].y += partial[t+stride].y;
+        }
+        __syncthreads();
+    }
+    for (size_t j = t; j < width; j += welchThreads)
+        frame[j] = tcf(float(frame[j].real() - partial[0].x / width),
+                       float(frame[j].imag() - partial[0].y / width)) * window[j];
+}
+
+__global__ void sumWelch(const tcf* fft, const tcf* second, thrust::complex<double>* sums, size_t width, size_t batch)
+{
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= width) return;
+    thrust::complex<double> sum(0);
+    for (size_t i = 0; i < batch; ++i)
+    {
+        const size_t j = i*width+k;
+        const thrust::complex<double> x(fft[j]);
+        const thrust::complex<double> y(second ? second[j] : fft[j]);
+        sum += thrust::conj(x) * y;
+    }
+    sums[k] += sum;
+}
+}
+
+void dsp::accumulateWelch(const gpuvec_c& a, const gpuvec_c& b, int s)
+{
+    auto& w = *welch;
+    const auto ptr = [](auto& v) { return thrust::raw_pointer_cast(v.data()); };
+    for (size_t i = 0; i < w.windows; ++i)
+    {
+        const size_t offset = w.start + i * w.hop;
+        const bool fields = w.kind == WelchKind::Fields;
+        auto transform = [&](const tcf* input, const tcf* multiplier, gpuvec_c& frames)
+        {
+            prepareWelch<<<batch_size,welchThreads,0,streams[s]>>>(
+                input, multiplier, ptr(frames), ptr(w.window),
+                resampled_trace_length, w.width, w.detrend);
+            handleError(cudaGetLastError());
+            calculateFFT(frames, s, CUFFT_FORWARD, w.plans[s]);
+        };
+        transform(ptr(a)+offset, fields ? nullptr : ptr(b)+offset, w.frames[s]);
+        if (fields) transform(ptr(b)+offset, nullptr, w.second[s]);
+        sumWelch<<<(w.width+255)/256,256,0,streams[s]>>>(
+            ptr(w.frames[s]), fields ? ptr(w.second[s]) : nullptr, ptr(w.sums[s]), w.width, batch_size);
+        handleError(cudaGetLastError());
+    }
+}
+
+std::vector<std::complex<double>> dsp::readWelch(WelchKind kind, double segments, double fs)
+{
+    if (!welch || welch->kind != kind)
+        throw std::runtime_error("Configure the requested Welch estimator before acquisition");
+    if (segments == 0) throw std::runtime_error("Welch requires at least one completed batch");
+    synchronize();
+    const auto& w = *welch;
+    std::vector<std::complex<double>> density(w.width);
+    for (const auto& sums : w.sums)
+    {
+        thrust::host_vector<thrust::complex<double>> host = sums;
+        for (size_t k = 0; k < w.width; ++k)
+            density[(k + w.width/2) % w.width] += std::complex<double>(host[k].real(), host[k].imag());
+    }
+    const double scale = segments * w.windows * fs * w.energy;
+    for (auto& value : density) value /= scale;
+    return density;
 }
 
 void dsp::calculateFFT(gpuvec_c& data, int stream_num, int direction, cufftHandle& plan)

@@ -113,6 +113,86 @@ def _assert_complex64_array(actual, shape: tuple[int, ...], label: str) -> np.nd
     return arr
 
 
+def _check_field_welch(module, graphs):
+    # Unequal sidebands and a quadrature shift expose reversed bins or conjugation.
+    m = module.AverageFieldMeasurer(12, 2, 160, 1, 2, "average")
+    try:
+        m.set_amplitude(128)
+        for field in range(2):
+            m.set_calibration(field, 1., 0., 0., 0.)
+        m.set_firwin([1+0j] * 160)
+        m.set_intermediate_frequency(0.)
+        background = np.full((2, 80), 3+2j, dtype=np.complex64)
+        m.set_subtraction_trace_array(background)
+        with np.testing.assert_raises(ValueError):
+            m.configure_field_welch(start=8, stop=81)
+        m.configure_field_welch(32, 16, start=8, stop=72)
+        m.set_cuda_graph_replay(graphs)
+        with np.testing.assert_raises(RuntimeError):
+            m.get_cross_power_welch_psd()
+        wave = np.exp(2j * np.pi * np.arange(64) / 4)
+        tone = np.round(12 + 8*wave + 5*wave.conj())
+        rng = np.random.default_rng(7)
+        spectra = []
+        fs = 625e6
+        window = np.hanning(33)[:-1]
+        for i in range(6):
+            noise = rng.integers(-2, 3, (2, 64))
+            fields = (-1)**i * np.stack([tone, 1j*tone]) + noise
+            data = np.pad(fields, ((0, 0), (8, 8)), constant_values=70) + background
+            m.set_test_input(_interleaved_int8_input(*np.repeat(data, 2, axis=1)))
+            m.measure_test_batches(1)
+            for start in (0, 16, 32):
+                a, b = np.fft.fft(fields[:, start:start+32] * window)
+                spectra.append(a.conj() * b / (fs * (window @ window)))
+            freq, csd = m.get_field_welch_csd()
+            np.testing.assert_allclose(freq, np.fft.fftshift(np.fft.fftfreq(32, 1/fs)))
+            expected = np.fft.fftshift(np.mean(spectra, axis=0))
+            np.testing.assert_allclose(csd, expected, rtol=3e-5, atol=2e-6*abs(expected).max())
+        for center in (8, 16, 24):
+            assert csd.imag[center-2:center+3].argmax() == 2
+        m.reset_output()
+        with np.testing.assert_raises(RuntimeError):
+            m.get_field_welch_csd()
+    finally:
+        m.free()
+
+
+def _check_welch_cancellation(module, graphs):
+    # Alternating signs cancel in the mean trace but leave the same negative-frequency tone.
+    m = module.AverageFieldMeasurer(12, 3, 32, 2, 1, "average")
+    try:
+        m.set_amplitude(128)
+        for field in range(2):
+            m.set_calibration(field, 1., 0., 0., 0.)
+        m.set_firwin([1+0j] * 32)
+        m.set_intermediate_frequency(0.)
+        with np.testing.assert_raises(RuntimeError):
+            m.get_cross_power_welch_psd()
+        with np.testing.assert_raises(ValueError):
+            m.configure_cross_power_welch(8, 8)
+        m.configure_cross_power_welch(8, detrend=False)
+        m.set_cuda_graph_replay(graphs)
+        tone = [1, -1j, -1, 1j] * 8
+        for sign in (1, -1, 1, -1):
+            m.set_test_input(_interleaved_int8_input([1] * 32, [sign*z for z in tone]))
+            m.measure_test_batches(1)
+        with np.testing.assert_raises(RuntimeError):
+            m.configure_cross_power_welch()
+        freq, density = m.get_cross_power_welch_psd()
+        assert freq[density.argmax()] == -625e6 / 4
+        np.testing.assert_allclose(density.sum() * (625e6 / 8), 1., rtol=2e-6)
+        m.reset_output()
+        with np.testing.assert_raises(RuntimeError):
+            m.get_cross_power_welch_psd()
+        m.set_test_input(_interleaved_int8_input([1] * 32, [2] * 32))
+        m.measure_test_batches(1)
+        _, density = m.get_cross_power_welch_psd()
+        np.testing.assert_allclose(density.sum() * (625e6 / 8), 4., rtol=2e-6)
+    finally:
+        m.free()
+
+
 def _assert_unavailable(func, label: str) -> None:
     try:
         func()
@@ -472,6 +552,7 @@ def _check_delays(module, graphs: bool) -> None:
                 m.set_firwin([1+0j] * length)
                 m.set_intermediate_frequency(0.)
                 m.set_subtraction_trace_array(background)
+                m.configure_cross_power_welch(7, 3)
                 m.set_cuda_graph_replay(graphs)
                 if mode != "average_g1_g2":
                     _assert_unavailable(m.get_g2_correlator_array, "G2 matrix")
@@ -486,6 +567,14 @@ def _check_delays(module, graphs: bool) -> None:
                         continue
                     a, b = processed[:count].transpose(2, 0, 1)
                     p = a.conj() * b
+                    frames = np.lib.stride_tricks.sliding_window_view(p, 7, axis=1)[:, ::4]
+                    window = np.hanning(8)[:-1]
+                    fft = np.fft.fft((frames - frames.mean(axis=-1, keepdims=True)) * window)
+                    fs = 1.25e9 / ovs
+                    reference_psd = np.mean(abs(fft)**2, axis=(0, 1)) / (fs * (window @ window))
+                    freq, density = m.get_cross_power_welch_psd()
+                    np.testing.assert_allclose(freq, np.fft.fftshift(np.fft.fftfreq(7, 1/fs)))
+                    np.testing.assert_allclose(density, np.fft.fftshift(reference_psd), rtol=3e-5)
                     expected = {"g1_tau": [np.mean(b[:, :n-k].conj() * a[:, k:]) for k in range(n)]}
                     if mode in ("average_g1_g2", "g1_g2_tau"):
                         expected["g2_tau"] = [np.mean(p[:, :n-k] * p[:, k:]) for k in range(n)]
@@ -543,6 +632,8 @@ def main() -> None:
 
     _run_invalid_constructor_cases(module)
     _run_invalid_setter_cases(module)
+    _check_welch_cancellation(module, args.cuda_graphs)
+    _check_field_welch(module, args.cuda_graphs)
     _check_delays(module, args.cuda_graphs)
 
     for second_oversampling in args.second_oversampling:

@@ -7,6 +7,7 @@
 
 #include <cuComplex.h>
 #include <vector>
+#include <memory>
 #include <complex>
 #include <tuple>
 #include <cufft.h>
@@ -32,6 +33,8 @@ typedef thrust::device_vector<char2> gpubuf_one;
 typedef int8_t *hostbuf;
 typedef std::vector<float> stdvec;
 typedef std::vector<std::complex<float>> stdvec_c;
+
+enum class WelchKind { CrossPower, Fields };
 
 enum class ResultMode
 {
@@ -148,6 +151,10 @@ class dsp
     bool lagOnly() const { return result_mode == ResultMode::G1Tau || result_mode == ResultMode::G1G2Tau; }
     void accumulateLags(const gpuvec_c& a, const gpuvec_c& b, int stream);
 
+    struct WelchState;
+    std::unique_ptr<WelchState> welch;
+    void accumulateWelch(const gpuvec_c& a, const gpuvec_c& b, int stream);
+
     /* Filtering windows */
     gpuvec_c firwin;
 
@@ -228,6 +235,9 @@ public:
     void resetOutput();
 
     int compute(const hostbuf buffer_ptr);
+
+    void configureWelch(WelchKind kind, int width, int overlap, bool detrend, int start, int stop);
+    std::vector<std::complex<double>> readWelch(WelchKind kind, double segments, double fs);
 
     void setCudaGraphReplay(bool enabled);
     bool isCudaGraphReplayEnabled() const { return processing_graphs[0] != nullptr; }

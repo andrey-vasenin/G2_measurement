@@ -8,6 +8,7 @@
 #include <string>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <pybind11/pybind11.h>
@@ -44,6 +45,44 @@ py::array_t<output_complex_t> g2Array(Measurement& m)
         m.readG2(data);
     }
     return result;
+}
+
+void configureWelch(Measurement& m, WelchKind kind, py::object nperseg, py::object noverlap,
+                    bool detrend, int start, py::object stopArg)
+{
+    const int length = m.getResampledTraceLength();
+    const int stop = stopArg.is_none() ? length : stopArg.cast<int>();
+    if (start < 0 || stop <= start || stop > length)
+        throw py::value_error("Require 0 <= start < stop <= processed trace length");
+    const int span = stop - start;
+    const int defaultWidth = kind == WelchKind::CrossPower && span > 256 ? 256 : span;
+    const int width = nperseg.is_none() ? defaultWidth : nperseg.cast<int>();
+    const int overlap = noverlap.is_none() ? width / 2 : noverlap.cast<int>();
+    py::gil_scoped_release release;
+    m.configureWelch(kind, width, overlap, detrend, start, stop);
+}
+
+template<class T>
+py::tuple welchArrays(Measurement& m)
+{
+    constexpr bool fields = std::is_same_v<T, std::complex<double>>;
+    std::pair<double, std::vector<std::complex<double>>> result;
+    {
+        py::gil_scoped_release release;
+        result = m.readWelch(fields ? WelchKind::Fields : WelchKind::CrossPower);
+    }
+    const auto n = static_cast<py::ssize_t>(result.second.size());
+    py::array_t<double> freq(n);
+    py::array_t<T> density(n);
+    auto* bins = freq.mutable_data();
+    auto* values = density.mutable_data();
+    for (py::ssize_t i = 0; i < n; ++i)
+    {
+        bins[i] = (i - n/2) * (result.first / n);
+        if constexpr (fields) values[i] = result.second[i];
+        else values[i] = result.second[i].real();
+    }
+    return py::make_tuple(freq, density);
 }
 
 size_t shapeElementCount(const std::vector<py::ssize_t> &shape)
@@ -209,6 +248,23 @@ PYBIND11_MODULE(AverageField, m)
                 values.push_back(s21.second);
             return makeComplexArray(values, {static_cast<py::ssize_t>(values.size())});
         })
+        .def("configure_cross_power_welch", [](Measurement& m, py::object width, py::object overlap, bool detrend)
+        {
+            configureWelch(m, WelchKind::CrossPower, width, overlap, detrend, 0, py::none());
+        }, "nperseg"_a = py::none(), "noverlap"_a = py::none(), "detrend"_a = true,
+           "Enable per-trigger GPU Welch of cross-power before acquisition.")
+        .def("get_cross_power_welch_psd", &welchArrays<double>,
+             "Return frequencies (Hz) and cross-power PSD (mV^4/Hz).")
+        .def("configure_field_welch", [](Measurement& m, py::object width, py::object overlap,
+                                          bool detrend, int start, py::object stop)
+        {
+            configureWelch(m, WelchKind::Fields, width, overlap, detrend, start, stop);
+        }, "nperseg"_a = py::none(), "noverlap"_a = py::none(), "detrend"_a = false,
+           "start"_a = 0, "stop"_a = py::none(),
+           "Enable GPU Welch field cross-spectrum on processed samples [start, stop). "
+           "Defaults to the full selected interval and preserves the center line.")
+        .def("get_field_welch_csd", &welchArrays<std::complex<double>>,
+             "Return ascending baseband Hz and complex mean conj(FFT(A))*FFT(B) density (mV^2/Hz).")
         .def("get_cross_power", &Measurement::getCrossPower, release_gil())
         .def("get_cross_power_array", [](Measurement &measurement)
         {
