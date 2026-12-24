@@ -8,6 +8,7 @@ old_files
 x64
 changes.txt
 *.py
+__pycache__/
 *.ipynb
 !tools/
 !tools/*.py

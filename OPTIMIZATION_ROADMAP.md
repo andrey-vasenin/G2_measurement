@@ -1,10 +1,294 @@
 # AverageField project status and GPU optimization roadmap
 
-Updated 2026-12-08 · RTX 5090 · Spectrum M4i.2212-x8 · MeasurementPC
+Updated 2026-12-21 · RTX 5090 · Spectrum M4i.2212-x8 · MeasurementPC
 
-[Next experiments](#next-experiments) · [Earlier baselines](#earlier-baselines) · [Completed milestones](#completed-milestones) · [Verification and handoff](#verification-and-handoff) · [Original measurements](#original-measurements)
+[Release work](#release-work) · [Benchmark record](#benchmark-record) · [Earlier baselines](#earlier-baselines) · [Completed milestones](#completed-milestones) · [Verification and handoff](#verification-and-handoff) · [Original measurements](#original-measurements)
 
 ## Current state
+
+**Next deliverable — a qualified native release for triggered Mollow measurements.**
+The December 8 M1–M15 benchmark record is preserved below. Its local artifacts,
+then-current defaults and statements about remaining work describe that campaign.
+M17 passed synthetic verification on the local candidate. M18 found that
+one cumulative 2^28-segment G1 run exceeded the weak-signal test tolerance.
+Independent 2^22-segment blocks passed. Validate the block approach on the
+actual matrix workload next. M16 and M18–M20 remain open.
+A completed optimization experiment may have resulted in retaining the baseline.
+
+Source inspected at `c1b7918` on `dev` includes the G1/G2 delay modes and both
+Welch estimators. In separate import checks, the local Release module exposed
+acquisition statistics, graph controls, delay getters and Welch methods. The
+QO copy still exposed the older API. No new hardware benchmark, binary promotion
+or source-to-artifact certification is implied by these checks.
+
+The paired documents in the sibling checkout are
+[QO master plan](https://github.com/Focix/QO-measurements/blob/dev/PLAN.md) and
+[AverageField contract v1.0](https://github.com/Focix/QO-measurements/blob/dev/docs/averagefield-contract.md).
+Use the local paths `../QO-measurements-dev/PLAN.md` and
+`../QO-measurements-dev/docs/averagefield-contract.md` on MeasurementPC.
+The sibling `../QO-measurements` currently tracks `main`. Pin the
+contract revision and QO commit for each release. QO owns experiment semantics,
+instrument configuration, calibration policy, datasets, retries and gate decisions.
+AverageField owns native correctness, resource ownership, numerical limits,
+performance evidence and the versioned binary. Coordinate interface changes
+before either side depends on them.
+
+## Release work
+
+| Milestone | Prerequisite | Evidence delivered to QO |
+|---|---|---|
+| M16 · continuous order and triggered limits | Known analog input for order tests, independent edges for trigger tests | Separate qualifications for each workload. Extend rates as needed |
+| M17 · Welch verification | Release candidate and CPU fixtures | Two estimator reports and a same-segment matrix comparison |
+| M18 · production profiles | Defined QO workload, M17 for Welch profiles | Measured operating envelopes for each acquisition configuration |
+| M19 · release handoff | M18 for each supported profile | Manifest, tested binary, rollback artifact and reproducible test reports |
+| M20 · deployed qualification | M19 and QO deployment | Joint engineering, physics and production evidence by profile |
+
+Run M18–M20 incrementally. Qualify the matrix path first without changing the
+scientific estimator. Follow with paired and Welch-only profiles. Keep optional
+G2 and continuous work independent of the initial triggered deployment. The
+M16 analog sequence is required before claiming gapless samples. Any extension
+beyond measured trigger limits needs new counted validation.
+
+### [x] M17. Benchmark and verify the two Welch estimators
+
+The December 16 change adds an optional Welch estimator alongside any
+two-field mode. See [the estimator definitions](README.md) and
+[the native binding](binding.cpp). Only one Welch configuration is active.
+Use ordinary submission first. Configure before graph replay and verify both paths.
+
+- Field CSD uses conj(FFT(w A)) FFT(w B) after template subtraction. Use a
+  steady-state interval, periodic Hann and detrend off by default. Check
+  complex128 mV²/Hz, ascending Hz and phase with deliberately unequal channels.
+- Cross-power PSD uses the squared FFT magnitude of windowed conj(A) B,
+  detrended by default. Check float64 mV⁴/Hz and opposite-phase segments.
+  Keep this fourth-order diagnostic separate from fluorescence.
+- Extend the existing smoke fixtures with independent NumPy references for
+  odd/even widths, overlap, partial trailing windows, DC, known phase/delay,
+  large dynamic range, cropped bounds, subtraction, reset and readback after
+  multiple chunks. Check rejected layouts and configuration changes.
+- For QO `both`, enable field Welch on `average_g1`. Reproduce the same
+  windowed CSD from the G1 matrix using its conjugation convention. Separately
+  compare the QO lag-FFT estimator's integrated power, peak positions and
+  widths on matched bands. Specify tolerances and frequency resolution first.
+- Time matrix-only, Welch-only and simultaneous acquisition on identical
+  inputs. Record repeats through GPU completion, final readback, memory and
+  numerical error. Retain the benchmark harness, command lines and output
+  hashes. Do not reuse the M9 or delay-only rates as Welch results.
+
+#### M17 synthetic results · 2026-12-20
+
+QO GPU6, contract 1.0, local `dev` at `0ce70bc` with working-tree plan
+updates. The first release still uses the matrix estimator. No instrument,
+consumer binary, experiment setting or QO gate changed.
+
+The native reference is `c1b7918` in `build/m17-qom`. The candidate in
+`build/m17-split` adds the working-tree [Welch reduction](dsp.cu)
+(Git blob `1697b2d868c15359b4afff6119525972e1b4c2f3`). Both are fresh
+`windows-qom-ninja` Release builds with four streams, native RTX 5090,
+driver 580.97, CUDA 13.0.48, MSVC 19.44.35215, qom CPython 3.13.13,
+NumPy 2.4.5 and pybind11 3.0.4. The local binary SHA-256 values are
+
+- Reference `18ec7c949f81a09fa3192144d792c02b13f34de04e5c5a4c655a508ce6e34a4f`
+- Candidate `85bedb9880e47fb00f77b1ca93c65ebae893ae143564df31ee06c05520e7af2b`
+
+Nsight Systems 2025.3.2 showed a serial loop over every trigger per bin.
+The candidate splits each batch into up to 256 contiguous groups, writes
+disjoint double-precision partials and combines them in fixed order per
+stream. Batches through 64 keep one pass. Scratch is allocated only with
+Welch and reused across windows. At batch 8,192 the 1,500-bin CSD uses
+11.72 MiB of extra scratch across four streams. The summed reduction time
+for eight warmed batches fell from 56.12 to 3.00 ms for field CSD and
+375.72 to 10.49 ms for cross-power PSD. Kernel durations overlap across
+streams. See local `build/m17-trace-{field,field2,psd2,psd3}.sqlite`.
+
+The table gives median raw-input MiB/s over three runs of 1,048,576 segments
+after eight warm-up batches. Four int8 channels, nominal 1.25 GS/s each,
+1,600 samples, factor 1, identical repeated pinned input, identity
+calibration and filter, 128 mV range, zero IF and template. Times include
+H2D and wall time through GPU completion. Readbacks are separate. Memory
+is the candidate's sampled device usage increase before readback, subject
+to other device activity and missing transient peaks.
+
+| Output | Batch | Reference | Candidate | Candidate graphs | Candidate segments/s, ordinary | Device MiB, ordinary |
+|---|---:|---:|---:|---:|---:|---:|
+| Matrix | 1,024 | 10,024 | 10,016 | 10,021 | 1,640,972 | 408 |
+| Matrix | 8,192 | 9,606 | 9,615 | 9,569 | 1,575,283 | 2,114 |
+| Field Welch | 1,024 | 20,119 | 23,089 | 25,284 | 3,782,966 | 392 |
+| Field Welch | 8,192 | 13,417 | 20,934 | 20,942 | 3,429,762 | 2,770 |
+| Both | 1,024 | 8,835 | 9,730 | 9,735 | 1,594,143 | 496 |
+| Both | 8,192 | 7,518 | 8,594 | 8,580 | 1,408,026 | 2,882 |
+| Cross-power PSD | 1,024 | 3,775 | 11,327 | 22,550 | 1,855,745 | 304 |
+| Cross-power PSD | 8,192 | 3,778 | 17,639 | 18,295 | 2,889,960 | 2,068 |
+
+At 8,192 ordinary, median main G1 readback was 4.93 ms for matrix and
+5.04 ms for both. The paired CSD took another 0.084 ms. Welch-only CSD
+took 0.204 ms and cross-power PSD 0.049 ms. Field Welch used one periodic
+Hann over [63, 1563), no detrending. PSD used 11 complete detrended
+256-sample windows at hop 128. Maximum absolute density errors versus
+NumPy across candidate runs were 2.82e-13 mV²/Hz and 1.75e-11 mV⁴/Hz,
+respectively, both below 3.86e-7 of the corresponding peak. The regrouped
+double sums change low bits. Candidate ordinary and graph density hashes
+matched at each batch. Average field and G1 hashes matched the reference.
+Existing S21 float atomic reductions can vary in summation order. In 50
+reads of one completed batch-8,192 paired run, S21 differed from the first
+read by at most 3.08e-8 mV and from the CPU mean by at most 3.78e-8 mV.
+
+#### Same-segment QO comparison
+
+[The integration check](tools/check_mollow_welch.py) calls QO's Gaussian
+filter, coherent template, steady-state bounds and symmetrized rectangular
+lag analysis. Eight distinct synthetic batches per stage (65,536 segments)
+use a 200 mV range, −0.1 GHz IF, −180 to −20 MHz mask, 60 MHz sigma,
+unequal sidebands and a coherent carrier. Both submission paths passed.
+Maximum complex CSD error relative to peak was 3.77e-6 against the NumPy
+signal chain and 1.63e-7 against the matching Hann quadratic sum from
+unsymmetrized G1. The checks use (relative tolerance, absolute tolerance
+as a fraction of peak) of (1e-4, 1e-5) and (3e-5, 2e-6), respectively.
+
+For the distinct lag analysis, use the real part after phase alignment and
+divide the unscaled lag FFT by Fs for integration. The synthetic channels
+are phase aligned. For lines at −50, 0 and +50 MHz, integrated powers
+within ±10 MHz differed by at most 0.17% (3% test limit). Peak offsets
+were at most 16.7 kHz. Interpolated FWHM was 1.111 MHz for field Welch
+and 0.417–0.419 MHz for the lag FFT. Both differences fit the one-bin
+test allowance of 0.833 MHz (lag spacing 0.417 MHz). The windows resolve
+narrow lines differently. Physical linewidth and science acceptance remain
+with QO. The [smoke suite](tools/smoke_measure_test.py) separately checks
+nonzero phase, delay, uneven batches, cancellation, detrending and resets.
+
+#### Reproduction
+
+Use the prepared shell from [README_BUILD.md](README_BUILD.md). Choose a
+fresh build directory for each revision. Use the same validation scripts on
+both binaries. Run the three benchmark commands again with `--cuda-graphs`
+and distinct filenames for replay. Local reports are
+`build/m17-{ref,new,graph}-{matrix,field,power}.json` and
+`build/m17-{qom,split}-mollow.json`, including array SHA-256 values.
+
+```bat
+set B=build/m17-repro
+cmake --preset windows-qom-ninja -B %B%
+cmake --build %B%
+ctest --test-dir %B% -L smoke --output-on-failure
+python tools/smoke_measure_test.py --build-dir %B% --cuda-graphs
+python tools/check_mollow_welch.py --build-dir %B% --qo-dir ../QO-measurements-dev --output %B%/mollow.json
+set OPTS=--build-dir %B% --segments 1600 --layouts two_complex --oversampling 1 --pinned-input --skip-copy --batches 1024 8192 --averages 1048576 --repeats 3
+python tools/benchmark_pipeline.py %OPTS% --modes average_g1 --output %B%/matrix.json
+python tools/benchmark_pipeline.py %OPTS% --modes average average_g1 --field-welch 63 1563 --output %B%/field.json
+python tools/benchmark_pipeline.py %OPTS% --modes average --cross-power-welch --output %B%/power.json
+```
+
+### [ ] M18. Establish acquisition profiles for actual experiments
+
+Start with the QO Mollow workload. The December notebook requested four int8
+channels at 1.25 GS/s each, 1,300 ns, a 1,800 ns plateau, no extra padding,
+90 ns digitizer delay, batch 8,192, 2^26 template and 2^28 signal averages.
+For 1,600 raw samples after rounding and a 1.8 µs period, the input budget is
+about 3,391 MiB/s. This exceeds the earlier ~3,290 MiB/s stable triggered
+observation. Verify actual segment length and clocks. Treat this as a test
+case requiring preflight, never a certified operating point.
+
+1. Agree required observables, error tolerances, duration and readback needs
+   with QO. Test representative stages separately, including template,
+   reference, signal and independent checkpoint blocks. Include `matrix`,
+   `both` and `welch`. Add delay or G2 profiles when requested.
+2. Vary batch, independent FIFO depth, graph replay, polling and block length.
+   Keep the scientific workload fixed. Baseline is four streams, ordinary
+   submission, fused kernels, existing FFT plans and synchronous readback.
+   Test optional stream builds as separate artifacts. Check free memory,
+   notification alignment, divisibility and sustained backlog.
+3. Compare cumulative output with independent blocks combined in complex128,
+   using actual counts and the weak-signal subtraction workload. Compare
+   native double Welch reductions at checkpoint intervals. Document the
+   maximum averaging depth actually tested. A fast batch can fail accuracy.
+4. Use triggered bursts with independently known edge counts and representative
+   readback beyond onboard buffering. Record programmed edges, card counter,
+   completed segments, actual duty, errors, fill trend and worst stalls.
+   Time GPU completion separately from acquisition calls. Verify reset and
+   prefix semantics after interrupted capture on an operator-controlled rig.
+5. Export each tested profile with the contract's hardware, release, workload,
+   effective parameters, validated limits, headroom and evidence. QO handles
+   selection, explicit overrides and physical timing changes. Never silently
+   lower sampling, discard observables, decimate or extend the period.
+
+#### M18 matrix accuracy · 2026-12-21
+
+For GPU4 and D11, test 64 independent blocks of 4,194,304 segments as the
+first long-run candidate. Keep the existing matrix estimator. The single
+2^28-segment accumulation failed the existing engineering check. No
+production profile has been approved.
+
+[The numerical harness](tools/check_batch_numerics.py) replayed the same
+268,435,456 segments on the M17 candidate in two ways. The input uses
+three intervals in proportions 1:2:1, with opposite variations around an
+int8 background. The template leaves approximately 0.001 + 0.002i mV.
+Settings were four channels, 1,600 samples, batch 8,192, factor 1, ordinary
+submission, 128 mV range, zero IF, identity filter and calibration. The
+reference computes the field and the mean of same-segment outer products
+in complex128. The engineering threshold is `rtol=3e-5, atol=3e-4` per entry.
+
+| Accumulation | Max field error (mV) | Max G1 error (mV²) | Field / G1 |
+|---|---:|---:|---|
+| One cumulative output | 6.680e-5 | 6.516e-3 | Pass / fail |
+| 64 independent outputs, complex128 host merge | 4.487e-5 | 2.181e-4 | Pass / pass |
+
+Reset outputs between blocks, retain the template, verify completed counts
+and weight each independent mean once. A second test at batches 1,024 and
+8,192 passed with unequal blocks of 49,152, 49,152 and 32,768 segments.
+The full comparison deliberately returns nonzero for the cumulative failure
+after writing both results. Use fresh output filenames.
+
+```bat
+python tools/check_batch_numerics.py --build-dir %B% --segment 1600 --averages 268435456 --batches 8192 --block-averages 4194304 --output %B%/full.json
+python tools/check_batch_numerics.py --build-dir %B% --segment 1600 --averages 131072 --batches 1024 8192 --block-averages 49152 --output %B%/tail.json
+python tools/transfer_budget.py --segment-samples 1600 --n-seg 8192 --channels 4 --period-ns 1800 --fifo-mib-s 3290 --safety-margin 0
+```
+
+Local reports are `build/m18-full.json` (SHA-256
+`c017f857c120e3623086e60678f3a8048a2caf6857c2dff1f679d7d4fd195cc0`)
+and `build/m18-final-tail.json`. These pageable synthetic tests isolate
+rounding. The two timers cover different readback and host work. Repeat
+with real template, signal and reference settings, calibrated receivers,
+polling, restart and counted triggers. Verify actual timing before arming.
+At 1.8 µs period the estimate is 3,390.8 MiB/s (50 MiB notification,
+200 MiB default ring), 3% beyond the historical 3,290 MiB/s comparison
+even without a safety margin. Keep QO's default overload rejection.
+
+### [ ] M19. Package a reproducible native release
+
+Build with [README_BUILD.md](README_BUILD.md) and [CMakePresets.json](CMakePresets.json).
+Record the exact source revision and build state, Python ABI, compiler, CUDA
+toolkit and target, flags, DLL dependencies, stream count, contract version,
+supported features, profile IDs and binary SHA-256. Include import, CPU reference,
+CUDA smoke, reset/reuse, numerical regression and failure-path reports.
+Repeat on the exact artifact offered for deployment. Make the release and
+evidence retrievable independently of ignored local build folders. Keep the
+prior consumer artifact for rollback. Exclude diagnostic and profiling builds.
+Automatic tests must never configure live instruments.
+
+### [ ] M20. Qualify the deployed engine through QO
+
+- **3a engineering.** QO verifies the loaded path and hash in a fresh process,
+  runs typed wrapper and simulated-backend checks, then a triggered matrix
+  measurement with both receiver calibrations, counts, timing, plots and a
+  reopened dataset. Exercise rollback before relying on the release.
+- **3b scientific.** Validate the physical triplet and splitting versus drive
+  with unpumped receivers. Collect same-segment comparisons, original complex
+  spectra, calibration identities, phase residuals and background conditions.
+- **3c production.** Require accepted estimator comparisons, sustained
+  stability with representative polling, independently weighted blocks,
+  interruption and restart tests, correctly deduplicated results and
+  verified cleanup. Verify the Welch-only profile before production use.
+
+For each stage link QO run IDs, profile, artifact and source hashes, raw reports,
+tolerances, deviations and outstanding limitations. A new build or material
+workload change reopens affected checks. Keep deployment and qualification
+status separate from the benchmark record.
+
+## Benchmark record
+
+The following sections retain the December 8 results and historical handoff
+instructions. M17–M20 above define the additional release work.
 
 **Milestone 15 is benchmarked. Keep the existing FFT plans and fused kernels.**
 cuFFT callbacks improved short-trace ordinary submission on synthetic
@@ -82,7 +366,7 @@ python tools/benchmark_pipeline.py --modes average_g1_g2 g1_tau g1_g2_tau --layo
 
 ## Next experiments
 
-M16 is the remaining milestone. Refine the counted-trigger limit and
+M16 remains open from the initial campaign. Refine the counted-trigger limit and
 verify continuous sample ordering when an analog source is available.
 
 ### [x] 10. Prototype CUDA Graph replay

@@ -22,6 +22,7 @@ import time
 import numpy as np
 
 from smoke_import import _find_module, _load_module
+from welch_reference import welch_reference
 
 
 class Cuda:
@@ -114,6 +115,14 @@ def run_case(module, cuda, segment, batch, ovs, mode, layout, args):
         # Identity filtering still executes the full FFT/filter/IFFT path.
         m.set_firwin([1 + 0j] * segment)
         m.set_intermediate_frequency(0.0)
+        welch_getter = None
+        if args.field_welch:
+            lo, hi = args.field_welch
+            m.configure_field_welch(start=lo, stop=hi)
+            welch_getter = "get_field_welch_csd"
+        elif args.cross_power_welch:
+            m.configure_cross_power_welch()
+            welch_getter = "get_cross_power_welch_psd"
         raw = np.random.default_rng(20261117).integers(-16, 17, (segment, channels), dtype=np.int8)
         test_input = raw.ravel().tolist()
         if args.pinned_input:
@@ -133,6 +142,8 @@ def run_case(module, cuda, segment, batch, ovs, mode, layout, args):
             start = time.perf_counter()
             m.set_cuda_graph_replay(True)
             graph_setup_s = time.perf_counter() - start
+            if not m.is_cuda_graph_replay_enabled():
+                raise RuntimeError("Graph replay was requested but is inactive")
             start = time.perf_counter()
             m.measure_test_batches(1)
             cuda.sync()
@@ -162,7 +173,11 @@ def run_case(module, cuda, segment, batch, ovs, mode, layout, args):
                 cuda.call("cudaProfilerStop")
             memory_samples.append(cuda.used_mib())
 
+        if m.get_averages_done() != args.averages:
+            raise RuntimeError("Incomplete synthetic run")
         getters = ["get_average_field_array", "get_s21_array"]
+        if welch_getter:
+            getters.append(welch_getter)
         if mode in ("average_g1_g2", "g1_tau", "g1_g2_tau"):
             getters.append("get_g1_tau_array")
         if mode in ("average_g1_g2", "g1_g2_tau"):
@@ -180,15 +195,31 @@ def run_case(module, cuda, segment, batch, ovs, mode, layout, args):
                 start = time.perf_counter()
                 result = getattr(m, name)()
                 times.append(time.perf_counter() - start)
-                if not np.isfinite(result).all():
+                arrays = result if isinstance(result, tuple) else (result,)
+                if not all(np.isfinite(a).all() for a in arrays):
                     raise AssertionError(f"Non-finite {name}")
             outputs[name] = result
             readbacks[name] = {"median_ms": statistics.median(times) * 1000, "runs_s": times,
-                               "output_bytes": result.nbytes}
+                               "output_bytes": sum(a.nbytes for a in arrays),
+                               "sha256": [hashlib.sha256(a.tobytes()).hexdigest() for a in arrays]}
 
         expected = (raw[:, 0::2].astype(np.float64) + 1j * raw[:, 1::2]).T
         expected = expected.reshape(fields, segment // ovs, ovs).mean(axis=2)
         errors = {"average_max_abs_mv": float(np.max(np.abs(outputs["get_average_field_array"] - expected)))}
+        if welch_getter:
+            fs = 1.25e9 / ovs
+            if args.field_welch:
+                traces = expected[:, lo:hi]
+                width = hi - lo
+            else:
+                traces = expected
+                width = min(256, traces.shape[1])
+            ref = welch_reference(traces[None], fs, width, width // 2,
+                                  cross_power=args.cross_power_welch, detrend=args.cross_power_welch)
+            freq, density = outputs[welch_getter]
+            np.testing.assert_allclose(freq, np.fft.fftshift(np.fft.fftfreq(width, 1/fs)), rtol=1e-12)
+            errors["welch_max_abs"] = float(abs(density - ref).max())
+            errors["welch_max_abs_over_peak"] = errors["welch_max_abs"] / float(abs(ref).max()) if ref.any() else None
         if "get_g1_tau_array" in outputs:
             a, b = expected
             n = len(a)
@@ -252,6 +283,11 @@ def main():
     parser.add_argument("--averages", type=int, default=1 << 20,
                         help="Fixed total segments per timed run; must divide by every batch size")
     parser.add_argument("--skip-copy", action="store_true")
+    welch = parser.add_mutually_exclusive_group()
+    welch.add_argument("--field-welch", type=int, nargs=2, metavar=("START", "STOP"),
+                       help="Add one periodic Hann per trigger in processed [START, STOP)")
+    welch.add_argument("--cross-power-welch", action="store_true",
+                       help="Add the default detrended cross-power PSD")
     parser.add_argument("--pinned-input", action="store_true",
                         help="Use the no-digitizer constructor's pinned buffer for synthetic input")
     parser.add_argument("--cuda-graphs", action="store_true",
@@ -261,12 +297,18 @@ def main():
                         help="Stream count of the build, used to time the first replay on each stream")
     parser.add_argument("--output", type=Path, default=Path("build/optimization_baseline.json"))
     args = parser.parse_args()
+    if (args.field_welch or args.cross_power_welch) and args.layouts != ["two_complex"]:
+        parser.error("Welch requires --layouts two_complex")
     if args.repeats < 1 or args.averages <= 0 or any(n <= 0 for n in args.segments + args.batches):
         parser.error("sizes, repeats, and averages must be positive")
     if any(args.averages % batch for batch in args.batches):
         parser.error("averages must be divisible by every batch size")
     if any(o not in (1, 2, 4) or any(n % o for n in args.segments) for o in args.oversampling):
         parser.error("resampling must be 1, 2, or 4 and divide every segment")
+    if args.field_welch:
+        lo, hi = args.field_welch
+        if not 0 <= lo < hi <= min(args.segments) // max(args.oversampling):
+            parser.error("Field Welch bounds must fit every processed trace")
     cuda = Cuda()
     module_path = _find_module(args.build_dir).resolve()
     module = _load_module(module_path)

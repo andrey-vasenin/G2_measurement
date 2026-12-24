@@ -98,11 +98,13 @@ struct dsp::WelchState
 {
     WelchKind kind;
     size_t start, width, hop, windows;
+    unsigned partitions;
     bool detrend;
     double energy = 0;
     gpuvec window;
     gpuvec_c frames[num_streams], second[num_streams];
     thrust::device_vector<thrust::complex<double>> sums[num_streams];
+    thrust::device_vector<thrust::complex<double>> partials[num_streams];
     cufftHandle plans[num_streams]{};
     ~WelchState()
     {
@@ -674,6 +676,9 @@ void dsp::configureWelch(WelchKind kind, int width, int overlap, bool detrend, i
     next->hop = width - overlap;
     next->windows = 1 + (stop - start - width) / next->hop;
     next->detrend = detrend;
+    // Expose parallel work across triggers even for short FFTs. Bound scratch
+    // space and the final reduction length independently of the batch size.
+    next->partitions = static_cast<unsigned>(std::min<size_t>(256, (batch_size + 63) / 64));
     std::vector<float> window(width);
     for (int i = 0; i < width; ++i)
     {
@@ -687,6 +692,8 @@ void dsp::configureWelch(WelchKind kind, int width, int overlap, bool detrend, i
         next->frames[s].resize(batch_size * width);
         if (kind == WelchKind::Fields) next->second[s].resize(batch_size * width);
         next->sums[s].resize(width, thrust::complex<double>(0));
+        if (next->partitions > 1)
+            next->partials[s].resize(size_t(width) * next->partitions);
         check_cufft_error(cufftPlan1d(&next->plans[s], width, CUFFT_C2C, int(batch_size)), "Creating Welch FFT");
         check_cufft_error(cufftSetStream(next->plans[s], streams[s]), "Setting Welch stream");
     }
@@ -734,18 +741,35 @@ __global__ void prepareWelch(const tcf* a, const tcf* b, tcf* frame, const float
                        float(frame[j].imag() - partial[0].y / width)) * window[j];
 }
 
-__global__ void sumWelch(const tcf* fft, const tcf* second, thrust::complex<double>* sums, size_t width, size_t batch)
+__global__ void sumWelch(const tcf* fft, const tcf* second, thrust::complex<double>* output, size_t width, size_t batch)
 {
     const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= width) return;
     thrust::complex<double> sum(0);
-    for (size_t i = 0; i < batch; ++i)
+    const size_t first = batch * blockIdx.y / gridDim.y;
+    const size_t end = batch * (blockIdx.y + 1) / gridDim.y;
+    for (size_t i = first; i < end; ++i)
     {
         const size_t j = i*width+k;
         const thrust::complex<double> x(fft[j]);
         const thrust::complex<double> y(second ? second[j] : fft[j]);
         sum += thrust::conj(x) * y;
     }
+    if (gridDim.y == 1)
+        output[k] += sum;
+    else
+        output[blockIdx.y * width + k] = sum;
+}
+
+__global__ void finishWelch(const thrust::complex<double>* partials, thrust::complex<double>* sums,
+                            size_t width, unsigned partitions)
+{
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= width) return;
+    // Fixed order, no inter-block atomics. Scratch is overwritten every window.
+    thrust::complex<double> sum(0);
+    for (unsigned p = 0; p < partitions; ++p)
+        sum += partials[p * width + k];
     sums[k] += sum;
 }
 }
@@ -768,9 +792,17 @@ void dsp::accumulateWelch(const gpuvec_c& a, const gpuvec_c& b, int s)
         };
         transform(ptr(a)+offset, fields ? nullptr : ptr(b)+offset, w.frames[s]);
         if (fields) transform(ptr(b)+offset, nullptr, w.second[s]);
-        sumWelch<<<(w.width+255)/256,256,0,streams[s]>>>(
-            ptr(w.frames[s]), fields ? ptr(w.second[s]) : nullptr, ptr(w.sums[s]), w.width, batch_size);
+        const dim3 grid((w.width+welchThreads-1)/welchThreads, w.partitions);
+        sumWelch<<<grid,welchThreads,0,streams[s]>>>(
+            ptr(w.frames[s]), fields ? ptr(w.second[s]) : nullptr,
+            w.partitions == 1 ? ptr(w.sums[s]) : ptr(w.partials[s]), w.width, batch_size);
         handleError(cudaGetLastError());
+        if (w.partitions > 1)
+        {
+            finishWelch<<<grid.x,welchThreads,0,streams[s]>>>(
+                ptr(w.partials[s]), ptr(w.sums[s]), w.width, w.partitions);
+            handleError(cudaGetLastError());
+        }
     }
 }
 

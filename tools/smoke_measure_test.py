@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from welch_reference import csd_from_g1, welch_reference
+
 
 def _add_dll_directories() -> None:
     cuda_path = os.environ.get("CUDA_PATH")
@@ -111,6 +113,98 @@ def _assert_complex64_array(actual, shape: tuple[int, ...], label: str) -> np.nd
         raise AssertionError(f"{label}: dtype {arr.dtype} != expected complex64")
     _assert_finite(arr.ravel(), label)
     return arr
+
+
+def _check_welch_partitions(module, graphs):
+    # set_test_input tiles one segment. Use the full batched subtraction API
+    # to distinguish missing, repeated or misweighted rows in uneven partitions.
+    for batch in (64, 65, 16385):
+        rng = np.random.default_rng(batch)
+        data = (rng.normal(size=(batch, 2, 8)) + 1j*rng.normal(size=(batch, 2, 8))).astype(np.complex64)
+        m = module.AverageFieldMeasurer(batch, batch, 8, 1, 1, "average")
+        try:
+            m.set_amplitude(128)
+            for field in range(2):
+                m.set_calibration(field, 1., 0., 0., 0.)
+            m.set_firwin([1+0j] * 8)
+            m.set_intermediate_frequency(0.)
+            m.set_test_input([0] * 32)
+            m.set_subtraction_trace((-data.transpose(1, 0, 2)).reshape(2, -1).tolist())
+            m.configure_field_welch()
+            m.set_cuda_graph_replay(graphs)
+            m.measure_test()
+            _, csd = m.get_field_welch_csd()
+            ref = welch_reference(data, 1.25e9, 8, 4, cross_power=False, detrend=False)
+            np.testing.assert_allclose(csd, ref, rtol=3e-5, atol=2e-6*abs(ref).max())
+        finally:
+            m.free()
+
+
+def _check_paired_welch(module, graphs):
+    """Unequal delayed fields, nonzero DC and weak sideband, partial final windows."""
+    one = module.AverageFieldMeasurer(1, 1, 128, 1, 1, "average", "one_complex")
+    try:
+        for configure in (one.configure_field_welch, one.configure_cross_power_welch):
+            with np.testing.assert_raises(ValueError):
+                configure()
+    finally:
+        one.free()
+
+    n, batch, fs = 128, 1031, 1.25e9
+    phase = 2j * np.pi * np.arange(n) / n
+    template = np.full((2, n), [[4+2j], [-2+3j]], dtype=np.complex64)
+    m = module.AverageFieldMeasurer(7*batch, batch, n, 1, 1, "average_g1")
+    try:
+        m.set_amplitude(128)
+        for field in range(2):
+            m.set_calibration(field, 1., 0., 0., 0.)
+        m.set_firwin([1+0j] * n)
+        m.set_intermediate_frequency(0.)
+        m.set_subtraction_trace_array(template)
+        for power, width, overlap, detrend in ((False, 33, 12, True), (True, 32, 8, False),
+                                                (False, 64, 32, False), (True, 31, 16, True)):
+            m.reset_output()
+            m.set_cuda_graph_replay(False)
+            lo, hi = (0, n) if power else (5, 120)
+            if power:
+                m.configure_cross_power_welch(width, overlap, detrend)
+                getter, unavailable = m.get_cross_power_welch_psd, m.get_field_welch_csd
+            else:
+                m.configure_field_welch(width, overlap, detrend, lo, hi)
+                getter, unavailable = m.get_field_welch_csd, m.get_cross_power_welch_psd
+            m.set_cuda_graph_replay(graphs)
+            if graphs:
+                with np.testing.assert_raises(RuntimeError):
+                    m.configure_field_welch()
+            traces = []
+            for i in range(7):
+                a = np.round(16 + (91-i)*np.exp(12*phase + i*0.7j) + np.exp(-28*phase))
+                b = np.round((0.3+0.6j)*np.roll(a, 3)) + i
+                trace = np.stack((a, b))
+                traces.append(trace)
+                m.set_test_input(_interleaved_int8_input(*(trace + template)), pinned=True)
+                m.measure_test_batches(1)
+                if i not in (0, 4, 6):
+                    continue
+                with np.testing.assert_raises(RuntimeError):
+                    unavailable()
+                freq, density = getter()
+                assert freq.flags.owndata and density.flags.owndata
+                assert freq.dtype == np.float64 and density.dtype == (np.float64 if power else np.complex128)
+                np.testing.assert_allclose(freq, np.fft.fftshift(np.fft.fftfreq(width, 1/fs)), rtol=1e-12)
+                fields = np.array(traces)[:, :, lo:hi]
+                ref = welch_reference(fields, fs, width, overlap, cross_power=power, detrend=detrend)
+                tol = dict(rtol=3e-5, atol=2e-6 * abs(ref).max())
+                np.testing.assert_allclose(density, ref, **tol)
+                if not power:
+                    g1 = m.get_g1_correlator_array()[lo:hi, lo:hi]
+                    paired = csd_from_g1(g1, fs, width, overlap, detrend)
+                    np.testing.assert_allclose(density, paired, **tol)
+            print(f"Welch power={power} width={width} max error / peak "
+                  f"{abs(density-ref).max()/abs(ref).max():.3g}")
+    finally:
+        m.free()
+    np.testing.assert_allclose(density, ref, **tol)
 
 
 def _check_field_welch(module, graphs):
@@ -634,6 +728,8 @@ def main() -> None:
     _run_invalid_setter_cases(module)
     _check_welch_cancellation(module, args.cuda_graphs)
     _check_field_welch(module, args.cuda_graphs)
+    _check_paired_welch(module, args.cuda_graphs)
+    _check_welch_partitions(module, args.cuda_graphs)
     _check_delays(module, args.cuda_graphs)
 
     for second_oversampling in args.second_oversampling:
